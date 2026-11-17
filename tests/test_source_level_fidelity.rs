@@ -370,7 +370,11 @@ fn the_stripped_deploy_copy_records_the_same_source_steps() {
         .join("target")
         .join("deploy")
         .join(format!("{CRATE_NAME}.so"));
-    assert!(deployed.is_file(), "cargo-build-sbf wrote no deploy copy at {}", deployed.display());
+    assert!(
+        deployed.is_file(),
+        "cargo-build-sbf wrote no deploy copy at {}",
+        deployed.display()
+    );
     assert!(
         std::fs::metadata(&deployed).unwrap().len() < std::fs::metadata(&rec.elf).unwrap().len(),
         "the deploy copy is expected to be the stripped one"
