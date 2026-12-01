@@ -23,6 +23,7 @@
 ##
 ## Solana: test corpus is pre-compiled SBPF .so artefacts.
 
+import std/os
 import repro_project_dsl
 import repro_dsl_stdlib/foreign_env
 when not defined(windows):
@@ -32,13 +33,26 @@ import "../codetracer-trace-format-nim/build_writer_artifacts"
 package codetracer_solana_recorder:
   defaultToolProvisioning (when defined(windows): tarball else: path)
 
+  # CI clones these siblings beside the checkout (the `siblings:` list in
+  # cross-repo-tests.yml) and runs against them, and the clone actions
+  # resolve each one from the committed lock, so the lock must pin them. No
+  # edge of this recipe reads them, so they are pinned, not used: their
+  # recipes are not folded into this recipe's lock.
+  pinned:
+    "codetracer"
+    "codetracer-vscode-extension"
+    "nix-blockchain-development"
+
   uses:
     # Rust toolchain — declared by version so the tarball-direct
     # provisioning entries in repro_dsl_stdlib/packages/cargo.nim /
     # rustc.nim / rustfmt.nim resolve on Windows. On Linux/macOS the
-    # nix flake supplies the same versions.
-    "rustc >=1.85"
-    "cargo >=1.85"
+    # nix flake supplies the same versions. The floor is the one the
+    # on-chain replay engine's Agave 4.3 crates declare (`rust-version`
+    # 1.97.1, the channel flake.nix pins): with a lower floor the Windows
+    # legs take the older default archive and cargo refuses those crates.
+    "rustc >=1.97.1"
+    "cargo >=1.97.1"
     # C compiler driver — rustc links through `cc`, and build scripts
     # (cc-rs, the Nim FFI) compile C. Declaring it puts its directory on
     # every cargo edge's PATH. Windows links with MSVC instead.
@@ -87,6 +101,18 @@ package codetracer_solana_recorder:
     when not defined(windows):
       "perl"
       "make"
+    # ... and the commands that build runs. make executes each recipe line
+    # through `sh`, and OpenSSL's Makefile and install step call these
+    # coreutils. A cargo edge's PATH holds only the tools declared for it, so
+    # without them the build fails with "make: sh: No such file or directory".
+    # (`sh`, `mkdir`, `rm`, `ln` and `basename` are declared elsewhere here.)
+    when not defined(windows):
+      "mv"
+      "cp"
+      "chmod"
+      "touch"
+      "cat"
+      "find"
     # `choco pack` / `choco push` in .github/workflows/publish-chocolatey.yml.
     # Windows-guarded because Chocolatey is a Windows package manager with no
     # POSIX build, so an unguarded entry would fail to resolve on Linux/macOS.
@@ -98,6 +124,19 @@ package codetracer_solana_recorder:
     "bash"
     "dirname"
     "grep"
+
+    # Workspace siblings the build reads by path: Cargo.toml's `path`
+    # dependencies compile codetracer-trace-format's crates and, through its
+    # ``codetracer_trace_writer_nim`` adapter, codetracer-trace-format-nim's
+    # Nim library; this recipe imports that repo's ``build_writer_artifacts``;
+    # and the ct-print edge below compiles from nim-stew and nim-results (the
+    # trace-format-nim package's nimble ``requires``). Naming them here is
+    # what pins them in ``repro.lock``, so CI clones the revisions the build
+    # was tested against.
+    "codetracer-trace-format"
+    "codetracer-trace-format-nim"
+    "nim-stew"
+    "nim-results"
 
   executable codetracerSolanaRecorder:
     name: "codetracer-solana-recorder"
@@ -147,10 +186,6 @@ package codetracer_solana_recorder:
     # §M4 — the whole-binary edge becomes a fan-out point without
     # changing this recipe.
 
-    const nimRoot = "../codetracer-trace-format-nim"
-    let decoderBuild = buildCtPrint(nimRoot)
-    let decoderBinary = ctPrintPath(nimRoot)
-
     let testsBuild = cargo.test(
       locked = true,
       noRun = true,
@@ -161,38 +196,71 @@ package codetracer_solana_recorder:
       ],
       extraOutputs = @["target/debug/deps"])
 
-    let testsRun = cargo.test(
-      locked = true,
-      actionId = "codetracer-solana-recorder.cargo-test-run",
-      after = @[testsBuild.action, decoderBuild],
-      extraInputs = @[
-        "Cargo.toml", "Cargo.lock",
-        "src", "tests", "test-programs",
-        "target/debug/deps", decoderBinary
-      ])
+    # The tools every cargo edge runs: the Rust toolchain, the Nim toolchain
+    # the trace writer's ``build.rs`` compiles with, and the C toolchain and
+    # libraries rustc and the build scripts link through.
+    let cargoEdgeToolRefs =
+      @["cargo", "rustc", "nim", "nimble", "git", "capnp", "zstd"] &
+      (when defined(linux): @["gcc", "pkg-config", "openssl", "perl", "make"]
+       elif defined(macosx): @["clang", "pkg-config", "openssl", "perl", "make"]
+       else: newSeq[string]()) &
+      # The vendored OpenSSL build (see `uses:`) runs make, which runs its
+      # recipes through `sh` and these coreutils.
+      (when defined(windows): newSeq[string]()
+       else: @["sh", "mkdir", "rm", "ln", "mv", "cp", "chmod", "touch", "cat", "find"])
+    for action in [recorderBuild, testsBuild.action]:
+      appendRegisteredActionToolIdentityRefs(action.id, cargoEdgeToolRefs)
 
-    # Existing Bash verification is a full test boundary, not a builder.
-    let cliVerify = shell(
-      command = "bash tests/verify-cli-convention-no-silent-skip.sh",
-      actionId = "codetracer-solana-recorder.verify-cli-convention",
-      after = @[testsRun.action],
-      extraInputs = @["tests/verify-cli-convention-no-silent-skip.sh",
-                      "Cargo.toml", "Cargo.lock", "src", "build.rs"],
-      cacheable = false)
+    # Reprobuild runs every ``build:`` body once more while the provider
+    # starts, with no request and so no project root
+    # (``activeProviderProjectRoot()`` is empty). Only a real invocation
+    # registers this package's graph: the startup pass's registrations are
+    # reset before it. The decoder's dependency directories are absolute paths
+    # under the project root, and ``buildCtPrint`` refuses any other, so in the
+    # startup pass the decoder and the tests that need it are not constructed.
+    # ``providerStartupBodyActive()`` says which pass this is; an empty root
+    # during a real invocation is a planning fault, so it is not tested for.
+    if not providerStartupBodyActive():
+      # ct-print imports the trace-format-nim package's nimble ``requires``
+      # (``stew``, ``results``). They are compiled from the pinned sibling
+      # checkouts named here and from nowhere else: ``buildCtPrint`` passes
+      # ``--noNimblePath`` with these directories, and Reprobuild compiles Nim
+      # on a scratch HOME, so the user's ``~/.nimble`` (which the cargo build's
+      # ``build.rs`` populates) is never visible to this edge. The edge
+      # therefore needs no ordering after the cargo builds.
+      const nimRoot = "../codetracer-trace-format-nim"
+      const nimDependencyRoots = ["../nim-stew", "../nim-results"]
+      var nimDependencyDirs: seq[string] = @[]
+      for dependencyRoot in nimDependencyRoots:
+        nimDependencyDirs.add(normalizedPath(activeProviderProjectRoot() / dependencyRoot))
+      let decoderBuild = buildCtPrint(nimRoot, nimDependencyDirs = nimDependencyDirs)
+      let decoderBinary = ctPrintPath(nimRoot)
 
-    for action in [recorderBuild, testsBuild.action, testsRun.action, cliVerify]:
-      appendRegisteredActionToolIdentityRefs(action.id,
-        ["cargo", "rustc", "nim", "nimble", "git", "capnp", "zstd"])
-      when defined(linux):
-        appendRegisteredActionToolIdentityRefs(action.id,
-          ["gcc", "pkg-config", "openssl", "perl", "make"])
-      elif defined(macosx):
-        appendRegisteredActionToolIdentityRefs(action.id,
-          ["clang", "pkg-config", "openssl", "perl", "make"])
-    when not defined(windows):
-      # The pinned owning SBF wrapper creates its real HOME cache mirror
-      # with these commands; the compiler/toolchain itself stays immutable.
-      appendRegisteredActionToolIdentityRefs(testsRun.action.id,
-        ["solana-sbf-sdk", "mkdir", "rm", "ln", "basename"])
-    appendRegisteredActionToolIdentityRefs(cliVerify.id, ["sh", "bash", "dirname", "grep"])
-    discard collect("test", @[testsRun.action, cliVerify])
+      let testsRun = cargo.test(
+        locked = true,
+        actionId = "codetracer-solana-recorder.cargo-test-run",
+        after = @[testsBuild.action, decoderBuild],
+        extraInputs = @[
+          "Cargo.toml", "Cargo.lock",
+          "src", "tests", "test-programs",
+          "target/debug/deps", decoderBinary
+        ])
+
+      # Existing Bash verification is a full test boundary, not a builder.
+      let cliVerify = shell(
+        command = "bash tests/verify-cli-convention-no-silent-skip.sh",
+        actionId = "codetracer-solana-recorder.verify-cli-convention",
+        after = @[testsRun.action],
+        extraInputs = @["tests/verify-cli-convention-no-silent-skip.sh",
+                        "Cargo.toml", "Cargo.lock", "src", "build.rs"],
+        cacheable = false)
+
+      for action in [testsRun.action, cliVerify]:
+        appendRegisteredActionToolIdentityRefs(action.id, cargoEdgeToolRefs)
+      when not defined(windows):
+        # The pinned owning SBF wrapper creates its real HOME cache mirror
+        # with these commands; the compiler/toolchain itself stays immutable.
+        appendRegisteredActionToolIdentityRefs(testsRun.action.id,
+          ["solana-sbf-sdk", "mkdir", "rm", "ln", "basename"])
+      appendRegisteredActionToolIdentityRefs(cliVerify.id, ["sh", "bash", "dirname", "grep"])
+      discard collect("test", @[testsRun.action, cliVerify])

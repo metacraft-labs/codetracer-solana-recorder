@@ -203,8 +203,8 @@ fn observed_int_vars(doc: &serde_json::Value) -> Vec<(String, i64)> {
 
 /// Decode every (varname, value-json) pair from step events for **non-
 /// register** variables, in the order they appear.  The record path no
-/// longer infers source-level locals (Recorder-Solana CXP-SOL-2,
-/// operator decision 2026-11-12), so [`assert_no_inferred_variables`]
+/// longer infers source-level locals (by design,
+/// since 2026-11-12), so [`assert_no_inferred_variables`]
 /// requires this to be empty.
 fn observed_compound_vars(doc: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
     let events = doc["events"].as_array().expect("events array");
@@ -227,8 +227,8 @@ fn observed_compound_vars(doc: &serde_json::Value) -> Vec<(String, serde_json::V
     out
 }
 
-/// Asserts the record path's no-inference contract (Recorder-Solana
-/// CXP-SOL-2, operator decision 2026-11-12): step variables are exactly
+/// Asserts the record path's no-inference contract (by
+/// design, since 2026-11-12): step variables are exactly
 /// the VM registers `r0..r10`, each an `Int`, and no source-text-inferred
 /// local (in particular none of `guessed`, the names the old synthesiser
 /// used to emit) appears.  Anti-vacuity: at least one step must carry all
@@ -834,7 +834,7 @@ fn test_nested_calls_test_call_names_resolved_via_dwarf() {
 //   combined     = 65  (10 + 30 + 25)
 //
 // The record path no longer infers `xs` / `pair` / `p` from the source
-// literals (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12):
+// literals (by design, since 2026-11-12):
 // step variables are exactly the registers r0..r10, which
 // `test_collections_test_records_registers_not_inferred_values` pins.
 
@@ -953,7 +953,7 @@ fn test_collections_test_via_ct_print_full() {
     );
 
     // ----- No inferred compound locals -----------------------------------
-    // The record path no longer infers locals (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+    // The record path no longer infers locals (by design, since 2026-11-12).
     assert_no_inferred_variables(
         &doc,
         &[
@@ -979,7 +979,7 @@ fn test_collections_test_records_registers_not_inferred_values() {
     ) else {
         return;
     };
-    // The record path no longer infers locals (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+    // The record path no longer infers locals (by design, since 2026-11-12).
     assert_no_inferred_variables(&doc, &["xs", "pair", "p"]);
 }
 
@@ -1387,7 +1387,7 @@ fn test_account_processing_test_via_ct_print_full() {
     );
 
     // ----- No inferred AccountInfo struct --------------------------------
-    // The record path no longer infers locals (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+    // The record path no longer infers locals (by design, since 2026-11-12).
     assert_no_inferred_variables(&doc, &["account", "before", "after"]);
 }
 
@@ -1402,7 +1402,7 @@ fn test_account_processing_test_records_registers_not_account_struct() {
     ) else {
         return;
     };
-    // The record path no longer infers locals (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+    // The record path no longer infers locals (by design, since 2026-11-12).
     assert_no_inferred_variables(&doc, &["account"]);
 }
 
@@ -1443,7 +1443,7 @@ fn test_step_count_helper_matches_counts_field() {
 // asserts the register stream and that
 // `let init = MyInstruction::Init { lamports: 500 };` is NOT inferred
 // as a `Variant` local: the record path no longer infers locals
-// (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+// (by design, since 2026-11-12).
 
 fn instruction_enum_dispatch_snapshots() -> (Vec<RegisterSnapshot>, Vec<(u64, &'static str, u32)>) {
     // process_instruction() body in instruction_enum_dispatch_test.rs:
@@ -1532,7 +1532,7 @@ fn test_instruction_enum_dispatch_test_via_ct_print_full() {
     assert_eq!(r0, vec![0, 0, 0, 501], "r0 (return) must end at 501",);
 
     // ----- No inferred Variant local -------------------------------------
-    // The record path no longer infers locals (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+    // The record path no longer infers locals (by design, since 2026-11-12).
     assert_no_inferred_variables(&doc, &["init", "discriminator", "result"]);
 }
 
@@ -1547,7 +1547,7 @@ fn test_instruction_enum_dispatch_records_registers_not_inferred_variant() {
     ) else {
         return;
     };
-    // The record path no longer infers locals (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+    // The record path no longer infers locals (by design, since 2026-11-12).
     assert_no_inferred_variables(&doc, &["init"]);
 }
 
@@ -1904,7 +1904,7 @@ fn test_anchor_program_test_via_ct_print_full() {
     );
 
     // ----- No inferred Context struct ------------------------------------
-    // The record path no longer infers locals (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+    // The record path no longer infers locals (by design, since 2026-11-12).
     assert_no_inferred_variables(&doc, &["ctx", "result"]);
 
     // ----- r0 returns the handler's final value ---------------------------
@@ -1947,8 +1947,8 @@ fn test_anchor_program_handler_name_resolved() {
 // returns `(Pubkey, u8)` — derived address and bump byte.  The strict
 // pin asserts that the bump byte surfaces as the final `r0` Int and that
 // the seed list is NOT inferred from its int-array literal: the record
-// path no longer infers locals (Recorder-Solana CXP-SOL-2, operator
-// decision 2026-11-12).
+// path no longer infers locals (by design, since
+// 2026-11-12).
 
 fn pda_derivation_snapshots() -> (Vec<RegisterSnapshot>, Vec<(u64, &'static str, u32)>) {
     // derive_vault_pda body (lines 57..67):
@@ -2031,7 +2031,7 @@ fn test_pda_derivation_test_bump_recorded_seeds_not_inferred() {
     );
 
     // ----- No inferred seed list -----------------------------------------
-    // The record path no longer infers locals (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+    // The record path no longer infers locals (by design, since 2026-11-12).
     assert_no_inferred_variables(&doc, &["seeds", "pda", "bump", "derived"]);
 
     // ----- bump byte as Int ------------------------------------------------
@@ -2058,7 +2058,7 @@ fn test_pda_derivation_test_bump_recorded_seeds_not_inferred() {
 // `msg!("balance: {}", balance)` is the canonical Solana debug-logging
 // idiom.  The recorder's `extract_macro_string_arg` captures the
 // literal format string only (`balance: {}`): the record path no longer
-// infers locals (Recorder-Solana CXP-SOL-2, operator decision
+// infers locals (by design, since
 // 2026-11-12), so it never interpolates runtime values.  Both pins below
 // assert that literal text in the io_event content.
 
@@ -2167,8 +2167,8 @@ fn test_msg_format_args_test_via_ct_print_full() {
     );
 
     // ----- msg! payloads are the literal format strings -------------------
-    // The record path no longer infers locals (Recorder-Solana CXP-SOL-2,
-    // operator decision 2026-11-12), so it cannot resolve the `{}` args
+    // The record path no longer infers locals (by design,
+    // since 2026-11-12), so it cannot resolve the `{}` args
     // against runtime values: each io_event payload is the macro's
     // literal format string, verbatim.
     let contents = observed_io_event_contents(&doc);
@@ -2227,8 +2227,8 @@ fn test_msg_format_args_are_not_interpolated() {
     };
     let contents = observed_io_event_contents(&doc);
     // Interpolation would require mapping `{}` args to source-level
-    // locals, which the record path no longer infers (Recorder-Solana
-    // CXP-SOL-2, operator decision 2026-11-12).  The payloads are
+    // locals, which the record path no longer infers (by
+    // design, since 2026-11-12).  The payloads are
     // therefore the literal format strings, in call-site order.
     assert_eq!(
         contents,
@@ -2248,8 +2248,8 @@ fn test_msg_format_args_are_not_interpolated() {
 // A nested struct literal (`let outer = Outer { inner, items, owner }`)
 // with string-literal fields, a `Vec<T>` element list, and a
 // `Pubkey::default()` placeholder.  The record path no longer infers
-// locals from such literals (Recorder-Solana CXP-SOL-2, operator
-// decision 2026-11-12): the strict pin asserts steps / calls / the msg!
+// locals from such literals (by design, since
+// 2026-11-12): the strict pin asserts steps / calls / the msg!
 // io_event, and that only the r0..r10 registers are recorded.
 
 fn nested_struct_snapshots() -> (Vec<RegisterSnapshot>, Vec<(u64, &'static str, u32)>) {
@@ -2328,7 +2328,7 @@ fn test_nested_struct_test_via_ct_print_full() {
     );
 
     // ----- No inferred Outer struct --------------------------------------
-    // The record path no longer infers locals (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+    // The record path no longer infers locals (by design, since 2026-11-12).
     assert_no_inferred_variables(&doc, &["outer", "inner", "items", "owner"]);
 }
 
@@ -2742,7 +2742,7 @@ fn test_result_error_propagation_test_via_ct_print_full() {
 // resolution surfaces each as a balanced Call/Return pair.  The
 // `msg!` payloads are the literal format strings: the record path no
 // longer infers locals such as `i` / `account_lamports`
-// (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+// (by design, since 2026-11-12).
 
 fn iterator_closures_snapshots() -> (Vec<RegisterSnapshot>, Vec<(u64, &'static str, u32)>) {
     // process_instruction body lives at lines 64..71:
@@ -2905,8 +2905,8 @@ fn test_iterator_closures_test_via_ct_print_full() {
     );
 
     // ----- io_event payloads are the literal msg! format strings -----------
-    // The record path no longer infers locals (Recorder-Solana CXP-SOL-2,
-    // operator decision 2026-11-12), so log_account's
+    // The record path no longer infers locals (by design,
+    // since 2026-11-12), so log_account's
     // `msg!("account {}: {} lamports", i, account_lamports)` is recorded
     // verbatim once per for-loop iteration, never interpolated.
     let contents = observed_io_event_contents(&doc);
@@ -2932,7 +2932,7 @@ fn test_iterator_closures_test_via_ct_print_full() {
 // helpers.  The subsequent struct-literal let-bindings
 // (`Clock { .. }` / `Rent { .. }`) are NOT inferred as locals and the
 // `msg!` payloads are the literal format strings: the record path no
-// longer infers locals (Recorder-Solana CXP-SOL-2, operator decision
+// longer infers locals (by design, since
 // 2026-11-12).
 
 fn sysvar_clock_rent_snapshots() -> (Vec<RegisterSnapshot>, Vec<(u64, &'static str, u32)>) {
@@ -3077,7 +3077,7 @@ fn test_sysvar_clock_rent_test_via_ct_print_full() {
     );
 
     // ----- No inferred Clock / Rent struct locals --------------------------
-    // The record path no longer infers locals (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+    // The record path no longer infers locals (by design, since 2026-11-12).
     assert_no_inferred_variables(
         &doc,
         &["clock", "rent", "unix_timestamp", "lamports_per_byte_year"],
@@ -3206,7 +3206,7 @@ fn test_declare_id_entrypoint_test_via_ct_print_full() {
     assert_eq!(
         contents,
         // Literal format string: the record path no longer infers locals
-        // (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+        // (by design, since 2026-11-12).
         vec!["processing instruction with value={}".to_string()],
         "the only io_event must be the `msg!` from line 66 — neither \
          `declare_id!` nor `entrypoint!` may surface a spurious one",
@@ -3358,7 +3358,7 @@ fn test_sol_log_data_compute_test_via_ct_print_full() {
 //     `let prefix = &instruction_data[..32];` and
 //     `let rest = &instruction_data[32..];` are NOT inferred as
 //     locals: the record path no longer infers locals
-//     (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+//     (by design, since 2026-11-12).
 //   * `let count = from_le_bytes_u64(&data);` produces a balanced
 //     Call/Return pair through the existing source-driven call-frame
 //     resolver — the helper's `u64::from_le_bytes(...)` body line is
@@ -3499,7 +3499,7 @@ fn test_memory_borrow_test_via_ct_print_full() {
     );
 
     // ----- No inferred borrowed-slice locals -----------------------------
-    // The record path no longer infers locals (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+    // The record path no longer infers locals (by design, since 2026-11-12).
     assert_no_inferred_variables(&doc, &["data", "prefix", "rest", "count"]);
 }
 
