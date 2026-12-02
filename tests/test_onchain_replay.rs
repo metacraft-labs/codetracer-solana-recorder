@@ -174,6 +174,205 @@ fn test_the_vm_path_test_fails_when_the_vm_path_breaks() {
     assert_eq!(verdict.cause, Some(Cause::Execution));
 }
 
+/// The divergence corpus, two cells the published
+/// window does not reach, each a bundle a live forward capture kept on
+/// 2026-11-12 with the exact prestate it held, so neither is patched:
+///
+/// * `failed-compute-exhausted` FAILED on chain (`ComputationalBudgetExceeded`).
+///   A failed transaction still pays its fee. LiteSVM 0.18 withdraws it, and
+///   the engine used to withdraw it again, so the payer came back short by
+///   exactly the fee, and every failed mainnet transaction was `divergent`.
+/// * `cpi-reentrant` invokes another program at depth 2 while a program is
+///   already on the stack.
+/// * `v0-custom-error` is a v0 message that FAILED on chain with the program's
+///   own error (`Custom(5)` in instruction 3), kept by a later capture.
+/// * `cpi-depth3` is a v0 message whose invocations nest three deep.
+#[test]
+fn test_the_pinned_corpus_replays_to_match() {
+    for name in [
+        "failed-compute-exhausted",
+        "cpi-reentrant",
+        "v0-custom-error",
+        "cpi-depth3",
+    ] {
+        let bundle = fixture(name);
+        let (_, verdict) = run(&bundle);
+        assert_eq!(verdict.status, Status::Match, "{name}: {:?}", verdict.facts);
+        assert!(verdict.cause.is_none(), "{name}");
+    }
+    // The fee, paid once, read off the chain's own record rather than restated.
+    let bundle = fixture("failed-compute-exhausted");
+    let (exec, _) = run(&bundle);
+    let meta = bundle.transactions[0].meta.as_ref().unwrap();
+    assert!(
+        exec.error.is_some(),
+        "the transaction failed on chain and must fail here"
+    );
+    let chain_post = meta["postBalances"][0].as_u64().unwrap();
+    let chain_pre = meta["preBalances"][0].as_u64().unwrap();
+    let fee = meta["fee"].as_u64().unwrap();
+    assert_eq!(
+        chain_pre - chain_post,
+        fee,
+        "on chain the payer paid the fee and nothing else"
+    );
+    let ours = exec.post_accounts[0].as_ref().map(|a| a.lamports);
+    assert_eq!(
+        ours,
+        Some(chain_post),
+        "the replay's payer after the failure"
+    );
+}
+
+/// A prestate-caused and an execution-caused
+/// divergence are told apart in ONE run, and counted per cause. The two
+/// injections are the two defects the arms above inject separately: the head
+/// state in place of the transaction's own, and `exit` written over the SPL
+/// Token entrypoint on the chain's own prestate.
+#[test]
+fn test_divergence_causes_are_classified_not_merely_counted() {
+    let bundle = fixture("p-token-transfer");
+    let (exec, stale_verdict) = run(&bundle);
+    let good = with_recorded_prefacts(&bundle, &exec.account_keys);
+
+    let break_entrypoint = |b: &ReplayBundle| {
+        let mut broken = b.clone();
+        let programdata = broken
+            .accounts
+            .iter_mut()
+            .find(|a| a.owner == "BPFLoaderUpgradeab1e11111111111111111111111" && !a.executable)
+            .expect("the SPL Token programdata account");
+        let mut data = programdata.data_bytes().unwrap();
+        let entry = entrypoint_offset(&data[45..]).expect("the ELF entrypoint lies in .text");
+        data[45 + entry..45 + entry + 8].copy_from_slice(&[0x95, 0, 0, 0, 0, 0, 0, 0]);
+        programdata.data = base64::engine::general_purpose::STANDARD.encode(&data);
+        broken
+    };
+
+    let verdicts = [
+        ("stale prestate", stale_verdict),
+        (
+            "broken VM on the chain's prestate",
+            run(&break_entrypoint(&good)).1,
+        ),
+        ("both defects", run(&break_entrypoint(&bundle)).1),
+        ("neither (control)", run(&good).1),
+    ];
+    let causes: Vec<Option<Cause>> = verdicts.iter().map(|(_, v)| v.cause.clone()).collect();
+    assert_eq!(
+        causes,
+        vec![
+            Some(Cause::Prestate),
+            Some(Cause::Execution),
+            // A wrong prestate makes every later difference unattributable, so
+            // the oracle names the prestate when both are present.
+            Some(Cause::Prestate),
+            None,
+        ],
+        "{:?}",
+        verdicts
+            .iter()
+            .map(|(n, v)| (n, &v.status, &v.cause))
+            .collect::<Vec<_>>()
+    );
+    // Counted per cause, not as one "divergent" figure.
+    let per_cause = |c: Cause| causes.iter().filter(|x| x.as_ref() == Some(&c)).count();
+    assert_eq!(per_cause(Cause::Prestate), 2);
+    assert_eq!(per_cause(Cause::Execution), 1);
+    assert_eq!(verdicts[3].1.status, Status::Match);
+}
+
+/// The Clock a slot executes under is `clock_time` when the bundle carries
+/// it, and `block_time` only when it does not. `cpi-reentrant` is a Phoenix
+/// Eternal self-CPI whose event records `Clock::unix_timestamp` at byte 17.
+/// Its slot and its parent share a second, so both fields agree on chain. Here
+/// `block_time` is moved one second ahead, which is what every slot whose
+/// second differs from its parent's looks like.
+#[test]
+fn test_the_clock_is_the_slots_clock_time_not_its_block_time() {
+    let original = fixture("cpi-reentrant");
+    let t = original.transactions[0]
+        .block_time
+        .expect("the fixture has a block time");
+
+    let mut ahead = original.clone();
+    ahead.transactions[0].block_time = Some(t + 1);
+    ahead.transactions[0].clock_time = Some(t);
+    let (_, with_clock_time) = run(&ahead);
+    assert_eq!(
+        with_clock_time.status,
+        Status::Match,
+        "{:?}",
+        with_clock_time.facts
+    );
+
+    // Control: with no clock_time the replay falls back to block_time, and the
+    // event's timestamp is one second ahead of the chain's.
+    ahead.transactions[0].clock_time = None;
+    let (_, without) = run(&ahead);
+    assert_eq!(without.status, Status::Divergent);
+    let detail = without
+        .facts
+        .iter()
+        .find(|f| f.name == "innerInstructions")
+        .and_then(|f| f.detail.clone())
+        .unwrap_or_default();
+    assert!(detail.contains("first differs at byte 17"), "{detail}");
+}
+
+/// An inner-instruction divergence names the first differing byte with both
+/// sides' bytes, so it can be diagnosed from the verdict alone. It found the
+/// Clock's timestamp one second off in a self-CPI event on 2026-11-12. The
+/// chain's recorded inner instruction is changed in one byte here, and
+/// everything else is the chain's own.
+#[test]
+fn test_an_inner_instruction_divergence_names_the_differing_byte() {
+    let bundle = fixture("ata-create-cpi");
+    let (exec, _) = run(&bundle);
+    let mut good = with_recorded_prefacts(&bundle, &exec.account_keys);
+    let (_, control) = run(&good);
+    assert_eq!(control.status, Status::Match, "{:?}", control.facts);
+
+    let meta = good.transactions[0].meta.as_mut().unwrap();
+    let (group, k, at) = meta["innerInstructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .find_map(|(g, grp)| {
+            grp["instructions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .find_map(|(k, ii)| {
+                    let d = bs58::decode(ii["data"].as_str()?).into_vec().ok()?;
+                    (!d.is_empty()).then_some((g, k, d.len() - 1))
+                })
+        })
+        .expect("an inner instruction with data");
+    let ii = &mut meta["innerInstructions"][group]["instructions"][k];
+    let mut data = bs58::decode(ii["data"].as_str().unwrap())
+        .into_vec()
+        .unwrap();
+    data[at] ^= 0xff;
+    ii["data"] = serde_json::Value::String(bs58::encode(&data).into_string());
+
+    let (_, verdict) = run(&good);
+    assert_eq!(verdict.status, Status::Divergent);
+    let detail = verdict
+        .facts
+        .iter()
+        .find(|f| f.name == "innerInstructions")
+        .and_then(|f| f.detail.clone())
+        .expect("innerInstructions carries a detail");
+    assert!(
+        detail.contains(&format!("first differs at byte {at}")),
+        "{detail}"
+    );
+    assert!(detail.contains(&format!("{:02x}", data[at])), "{detail}");
+}
+
 #[test]
 fn test_a_cpi_target_appears_in_the_trace() {
     let bundle = fixture("ata-create-cpi");
