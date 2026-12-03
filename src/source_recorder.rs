@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use codetracer_trace_types::{
-    EventLogKind, FieldTypeRecord, Line, NONE_VALUE, TypeId, TypeKind, TypeRecord, TypeSpecificInfo,
-    ValueRecord,
+    EventLogKind, FieldTypeRecord, Line, NONE_VALUE, TypeId, TypeKind, TypeRecord,
+    TypeSpecificInfo, ValueRecord,
 };
 use codetracer_trace_writer_nim::trace_writer::TraceWriter;
 use codetracer_trace_writer_nim::{TraceEventsFileFormat, create_trace_writer};

@@ -647,9 +647,9 @@ impl Builder<'_> {
                 declared
                     .iter()
                     .filter(|(line, name)| {
-                        lines
-                            .get(*line as usize - 1)
-                            .is_some_and(|l| l.contains(&format!("fn {}", short_function_name(name))))
+                        lines.get(*line as usize - 1).is_some_and(|l| {
+                            l.contains(&format!("fn {}", short_function_name(name)))
+                        })
                     })
                     .count()
             };
@@ -662,7 +662,11 @@ impl Builder<'_> {
                 if best == 0 {
                     Vec::new()
                 } else {
-                    scored.iter().filter(|(n, _)| *n == best).map(|(_, c)| *c).collect()
+                    scored
+                        .iter()
+                        .filter(|(n, _)| *n == best)
+                        .map(|(_, c)| *c)
+                        .collect()
                 }
             };
             if let [only] = chosen.as_slice() {
@@ -695,16 +699,18 @@ impl Builder<'_> {
             .map(|d| d.to_string_lossy().into_owned())
             .unwrap_or_default();
         let joined = Path::new(&dir).join(&name);
-        let resolved = self
-            .resolver
-            .resolve_in_crate(&joined, comp_dir, self.unit_crate.as_deref());
+        let resolved =
+            self.resolver
+                .resolve_in_crate(&joined, comp_dir, self.unit_crate.as_deref());
         if resolved.is_relative() {
             // Not settled yet: an id of this unit's own, so the same relative
             // path in another unit (another crate's `src/lib.rs`) stays apart.
             self.files.push(resolved.clone());
             let id = self.files.len() - 1;
-            self.file_ids
-                .insert(PathBuf::from(format!("{}\u{0}{}", resolved.display(), self.unit_index)), id);
+            self.file_ids.insert(
+                PathBuf::from(format!("{}\u{0}{}", resolved.display(), self.unit_index)),
+                id,
+            );
             self.pending_files.push((id, joined));
             file_map.insert(index, id);
             return Some(id);
@@ -1268,7 +1274,8 @@ impl PathResolver {
 
 /// Where Solana's platform tools build their Rust standard library: the
 /// path its DWARF names for `core`, `alloc` and `std` sources.
-const PLATFORM_TOOLS_LIBRARY: &str = "/home/runner/work/platform-tools/platform-tools/out/rust/library";
+const PLATFORM_TOOLS_LIBRARY: &str =
+    "/home/runner/work/platform-tools/platform-tools/out/rust/library";
 
 /// The local copy of a standard-library file the platform tools' DWARF names
 /// by its build machine's path: the `rust-src` the platform tools ship
@@ -1437,9 +1444,16 @@ mod tests {
         std::fs::create_dir_all(target.join("deploy")).unwrap();
         std::fs::create_dir_all(target.join("sbpf-solana-solana").join("release")).unwrap();
         let deployed = target.join("deploy").join("prog.so");
-        let unstripped = target.join("sbpf-solana-solana").join("release").join("prog.so");
+        let unstripped = target
+            .join("sbpf-solana-solana")
+            .join("release")
+            .join("prog.so");
         std::fs::write(&deployed, b"").unwrap();
-        assert_eq!(unstripped_build_of(&deployed), None, "no unstripped build yet");
+        assert_eq!(
+            unstripped_build_of(&deployed),
+            None,
+            "no unstripped build yet"
+        );
         std::fs::write(&unstripped, b"").unwrap();
         assert_eq!(unstripped_build_of(&deployed), Some(unstripped.clone()));
         // Only a `deploy/` program has one: the unstripped build itself, or
@@ -1458,7 +1472,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Two crates with a `src/lib.rs`: the program's dependency and an
         // unrelated one. The unit names which crate a path belongs to.
-        let entry = dir.path().join("registry").join("solana-program-entrypoint-2.3.0");
+        let entry = dir
+            .path()
+            .join("registry")
+            .join("solana-program-entrypoint-2.3.0");
         let other = dir.path().join("registry").join("log-0.4.27");
         for c in [&entry, &other] {
             std::fs::create_dir_all(c.join("src")).unwrap();
@@ -1467,9 +1484,14 @@ mod tests {
         let release = dir.path().join("target").join("release");
         std::fs::create_dir_all(release.join("deps")).unwrap();
         for (crate_name, root) in [("solana_program_entrypoint", &entry), ("log", &other)] {
-            let d = release.join("deps").join(format!("{crate_name}-0123456789abcdef.d"));
-            std::fs::write(&d, format!("{}: {}\n", d.display(), root.join("src/lib.rs").display()))
-                .unwrap();
+            let d = release
+                .join("deps")
+                .join(format!("{crate_name}-0123456789abcdef.d"));
+            std::fs::write(
+                &d,
+                format!("{}: {}\n", d.display(), root.join("src/lib.rs").display()),
+            )
+            .unwrap();
         }
         let elf = release.join("prog.so");
         std::fs::write(&elf, b"").unwrap();
@@ -1489,13 +1511,21 @@ mod tests {
     #[test]
     fn a_standard_library_file_resolves_to_the_platform_tools_rust_src() {
         let tools = tempfile::tempdir().unwrap();
-        let fmt = tools.path().join("rust/lib/rustlib/src/rust/library/core/src/fmt");
+        let fmt = tools
+            .path()
+            .join("rust/lib/rustlib/src/rust/library/core/src/fmt");
         std::fs::create_dir_all(&fmt).unwrap();
         std::fs::write(fmt.join("mod.rs"), "").unwrap();
         // SAFETY: tests in this module do not read this variable concurrently.
         unsafe { std::env::set_var("CODETRACER_SOLANA_PLATFORM_TOOLS", tools.path()) };
         let built = Path::new(PLATFORM_TOOLS_LIBRARY).join("core/src/fmt/mod.rs");
-        assert_eq!(platform_tools_library_source(&built), Some(fmt.join("mod.rs")));
-        assert_eq!(platform_tools_library_source(Path::new("/elsewhere/core/src/fmt/mod.rs")), None);
+        assert_eq!(
+            platform_tools_library_source(&built),
+            Some(fmt.join("mod.rs"))
+        );
+        assert_eq!(
+            platform_tools_library_source(Path::new("/elsewhere/core/src/fmt/mod.rs")),
+            None
+        );
     }
 }

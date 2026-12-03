@@ -370,7 +370,11 @@ fn the_stripped_deploy_copy_records_the_same_source_steps() {
         .join("target")
         .join("deploy")
         .join(format!("{CRATE_NAME}.so"));
-    assert!(deployed.is_file(), "cargo-build-sbf wrote no deploy copy at {}", deployed.display());
+    assert!(
+        deployed.is_file(),
+        "cargo-build-sbf wrote no deploy copy at {}",
+        deployed.display()
+    );
     assert!(
         std::fs::metadata(&deployed).unwrap().len() < std::fs::metadata(&rec.elf).unwrap().len(),
         "the deploy copy is expected to be the stripped one"
@@ -551,7 +555,7 @@ fn copies_kept_by_the_compiler_are_read_with_their_values() {
     assert_no_vm_addresses(&rec.trace);
 }
 
-/// Recorder-Solana CXP-SOL-2: the values the trace reads are the values the
+/// No inference from source text: the values the trace reads are the values the
 /// PROGRAM asserts. `main` runs `assert_eq!(compute(), N)` inside the SBF VM,
 /// so a completed run is the program's own check that `compute` returned N.
 /// The expected N is read out of that assertion in the source, never written

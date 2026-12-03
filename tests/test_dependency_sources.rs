@@ -45,7 +45,10 @@ fn a_program_with_dependencies_steps_through_real_files() {
         String::from_utf8_lossy(&build.stdout),
         String::from_utf8_lossy(&build.stderr)
     );
-    let elf = target_dir.join("sbpf-solana-solana").join("release").join("test_programs.so");
+    let elf = target_dir
+        .join("sbpf-solana-solana")
+        .join("release")
+        .join("test_programs.so");
     assert!(elf.is_file(), "no unstripped ELF at {}", elf.display());
 
     let out_dir = scratch.path().join("trace");
@@ -93,21 +96,32 @@ fn a_program_with_dependencies_steps_through_real_files() {
         .iter()
         .filter(|p| !p.is_absolute() || !p.is_file())
         .collect();
-    assert!(missing.is_empty(), "steps in files that do not exist: {:?}", dedup(&missing));
+    assert!(
+        missing.is_empty(),
+        "steps in files that do not exist: {:?}",
+        dedup(&missing)
+    );
 
     let first = &step_paths[0];
     assert!(
         first.ends_with("src/lib.rs")
-            && first
-                .components()
-                .any(|c| c.as_os_str().to_string_lossy().starts_with("solana-program-entrypoint")),
+            && first.components().any(|c| c
+                .as_os_str()
+                .to_string_lossy()
+                .starts_with("solana-program-entrypoint")),
         "the recording starts in solana-program-entrypoint's src/lib.rs, not {}",
         first.display()
     );
 
-    let program = crate_dir.join("src").join("solana_flow_test.rs").canonicalize().unwrap();
+    let program = crate_dir
+        .join("src")
+        .join("solana_flow_test.rs")
+        .canonicalize()
+        .unwrap();
     assert!(
-        step_paths.iter().any(|p| p.canonicalize().ok().as_deref() == Some(program.as_path())),
+        step_paths
+            .iter()
+            .any(|p| p.canonicalize().ok().as_deref() == Some(program.as_path())),
         "the handler's steps are in {}",
         program.display()
     );

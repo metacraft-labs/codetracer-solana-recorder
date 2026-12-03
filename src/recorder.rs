@@ -31,8 +31,8 @@
 //!
 //! It synthesises NO variables. This path has no DWARF variable information
 //! and the trace format cannot mark a name as inferred, so it records only the
-//! VM registers `r0`..`r10`, named as registers (Recorder-Solana CXP-SOL-2,
-//! operator decision 2026-11-12). Until then it guessed locals from `let`
+//! VM registers `r0`..`r10`, named as registers (by design,
+//! since 2026-11-12). Until then it guessed locals from `let`
 //! lines and function parameters and showed them as recovered variables.
 //! Named locals come from `source_recorder` when DWARF describes the program.
 //!
@@ -1503,8 +1503,8 @@ fn collect_struct_literal_lines(model: &SourceModel, start_line: u32) -> String 
 /// Synthesise the spec-mandated `RecordEvent`s for a step at `line_no`.
 /// Called immediately after `register_step` in the snapshot loop.
 ///
-/// It emits EVENTS only, never variables. Recorder-Solana CXP-SOL-2 (operator
-/// decision 2026-11-12): this path has no DWARF variable information, and the
+/// It emits EVENTS only, never variables, by design (since
+/// 2026-11-12): this path has no DWARF variable information, and the
 /// trace format cannot mark a name as inferred, so it records no name or value
 /// matched from source text. A `msg!`/`panic!` payload is its literal format
 /// string, never interpolated with a guessed binding; named locals come only

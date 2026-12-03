@@ -387,7 +387,7 @@ fn test_sbpf_step_events() {
 /// Test 7: Even with a real source file on disk, the record path must NOT
 /// surface source-text-inferred locals (``let a = ...``, ``let sum = ..``,
 /// etc.).  The record path no longer infers locals from source text
-/// (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12): step
+/// (by design, since 2026-11-12): step
 /// variables are exactly the VM registers ``r0..r10``.  This test writes a
 /// real source file at the path the recorder will read and asserts the
 /// trace's variable-name table contains the register names but none of
@@ -445,7 +445,7 @@ fn test_no_source_text_locals_are_emitted_even_when_source_exists() {
             var_names
         );
     }
-    // The record path no longer infers locals (Recorder-Solana CXP-SOL-2, operator decision 2026-11-12).
+    // The record path no longer infers locals (by design, since 2026-11-12).
     for guessed in ["a", "b", "sum", "doubled", "final_val"] {
         assert!(
             !var_names.contains(guessed),

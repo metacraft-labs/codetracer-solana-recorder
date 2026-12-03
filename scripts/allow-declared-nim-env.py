@@ -27,10 +27,23 @@ directory_bindings = {path: identity(path) for path in (sdk, sdk / ".git")}
 git = Path(os.environ["SOLANA_CI_GIT"])
 direnv = Path(os.environ["SOLANA_CI_DIRENV"])
 principals = {}
+def immutable_store_owner(resolved, info):
+    # A host-native Nix store is owned by root. A CI container that shares the
+    # host's store read-only through an unprivileged, idmapped mount cannot map
+    # host root, so the kernel reports the overflow uid instead
+    # (https://docs.kernel.org/admin-guide/sysctl/kernel.html#overflowgid-overflowuid).
+    # That owner is accepted only on a read-only mount: then nobody in the
+    # job, root included, can change the bytes.
+    if info.st_uid == 0:
+        return True
+    overflow = int(Path("/proc/sys/kernel/overflowuid").read_text())
+    return (info.st_uid == overflow and info.st_uid != os.geteuid()
+            and bool(os.statvfs(resolved).f_flag & os.ST_RDONLY))
+
 for tool in (git, direnv):
     resolved = tool.resolve(strict=True)
     info = resolved.stat()
-    if not str(resolved).startswith("/nix/store/") or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o222 or not info.st_mode & 0o111:
+    if not str(resolved).startswith("/nix/store/") or not stat.S_ISREG(info.st_mode) or not immutable_store_owner(resolved, info) or info.st_mode & 0o222 or not info.st_mode & 0o111:
         raise RuntimeError("CI metadata/trust tool differs from declared immutable package")
     principals[tool] = (str(resolved), file_binding(resolved), os.readlink(tool) if tool.is_symlink() else None)
 # Metadata reads need no network. Isolate them from inherited storage, config,

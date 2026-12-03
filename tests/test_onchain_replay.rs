@@ -185,7 +185,7 @@ fn test_the_vm_path_test_fails_when_the_vm_path_breaks() {
     assert_eq!(verdict.cause, Some(Cause::Execution));
 }
 
-/// Recorder-Solana CXP-SOL-4's divergence corpus, two cells the published
+/// The divergence corpus, two cells the published
 /// window does not reach, each a bundle a live forward capture kept on
 /// 2026-11-12 with the exact prestate it held, so neither is patched:
 ///
@@ -251,7 +251,7 @@ fn test_the_pinned_corpus_replays_to_match() {
     );
 }
 
-/// Recorder-Solana CXP-SOL-4: a prestate-caused and an execution-caused
+/// A prestate-caused and an execution-caused
 /// divergence are told apart in ONE run, and counted per cause. The two
 /// injections are the two defects the arms above inject separately: the head
 /// state in place of the transaction's own, and `exit` written over the SPL
