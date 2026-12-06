@@ -58,6 +58,10 @@ struct ActiveFrame {
     /// Inlined calls currently active inside this frame, outermost first,
     /// identified by the address of their scope (stable for the run).
     inlined: Vec<*const Scope>,
+    /// True once execution has advanced past the function's prologue header
+    /// line (`decl_line`), ensuring parameter stack spills have completed
+    /// before the first step and locals snapshot are emitted.
+    entered_body: bool,
 }
 
 /// Record `exec` as a source-level trace into `out_dir`.
@@ -144,6 +148,7 @@ impl SourceRecorder<'_> {
         let mut syscall_writes = exec.syscall_writes.iter();
         let mut syscall_log = exec.syscall_log.iter();
         let mut stack: Vec<ActiveFrame> = Vec::new();
+        let mut unmapped_depth: usize = 0;
         let mut last_position: Option<(usize, u32, Option<u32>)> = None;
 
         for (i, snap) in snapshots.iter().enumerate() {
@@ -158,24 +163,34 @@ impl SourceRecorder<'_> {
                     stack.push(ActiveFrame {
                         function: f,
                         inlined: Vec::new(),
+                        entered_body: false,
                     });
+                } else {
+                    unmapped_depth += 1;
                 }
             } else {
                 let prev = &snapshots[i - 1];
                 let continued = pc == prev.pc() + 1;
                 match decode(&exec.text, prev.pc()).map(|insn| insn.opc) {
                     Some(ebpf::CALL_IMM) | Some(ebpf::CALL_REG) if !continued => {
-                        if let Some(f) = debug.function_at(addr) {
+                        if unmapped_depth > 0 {
+                            unmapped_depth += 1;
+                        } else if let Some(f) = debug.function_at(addr) {
                             self.call(f);
                             stack.push(ActiveFrame {
                                 function: f,
                                 inlined: Vec::new(),
+                                entered_body: false,
                             });
                             last_position = None;
+                        } else {
+                            unmapped_depth += 1;
                         }
                     }
                     Some(ebpf::EXIT) => {
-                        if let Some(frame) = stack.pop() {
+                        if unmapped_depth > 0 {
+                            unmapped_depth -= 1;
+                        } else if let Some(frame) = stack.pop() {
                             self.unwind_inlined(&frame);
                             let value = self.return_value(
                                 debug.functions[frame.function].return_type,
@@ -191,7 +206,9 @@ impl SourceRecorder<'_> {
             }
 
             // Inlined calls entered or left within the current frame.
-            if let Some(frame) = stack.last_mut() {
+            if unmapped_depth == 0
+                && let Some(frame) = stack.last_mut()
+            {
                 let function = &debug.functions[frame.function];
                 let chain: Vec<&Scope> = function
                     .scope_chain(addr)
@@ -219,10 +236,33 @@ impl SourceRecorder<'_> {
                 }
             }
 
-            // A step at every new source position.
-            if let Some(position) = debug.position(addr) {
+            // A step at every new source position (skipping uninitialized
+            // function-prologue header lines until parameter stack spills finish).
+            let mut in_body = false;
+            let mut cur_line: u32 = 0;
+            if unmapped_depth == 0
+                && let Some(position) = debug.position(addr)
+            {
+                cur_line = position.line;
+                let skip_prologue = if let Some(frame) = stack.last_mut() {
+                    let decl = debug.functions[frame.function].decl_line;
+                    if !frame.entered_body
+                        && decl != 0
+                        && position.line == decl
+                        && frame.inlined.is_empty()
+                    {
+                        true
+                    } else {
+                        frame.entered_body = true;
+                        false
+                    }
+                } else {
+                    false
+                };
+                in_body = !skip_prologue;
+
                 let key = (position.file, position.line, position.column);
-                if last_position != Some(key) {
+                if !skip_prologue && last_position != Some(key) {
                     last_position = Some(key);
                     let path = &debug.files[position.file];
                     // A column is only encodable inside the text of its line:
@@ -242,14 +282,39 @@ impl SourceRecorder<'_> {
                         column.map(|c| Line(c as i64)),
                     );
                     if let Some(frame) = stack.last() {
-                        self.record_locals(&debug.functions[frame.function], addr, regs, &memory);
+                        self.record_locals(
+                            &debug.functions[frame.function],
+                            addr,
+                            regs,
+                            &memory,
+                            position.line,
+                            None,
+                        );
                     }
                 }
             }
 
             // Bring memory up to date with this instruction's effect, so it
             // is current at the next snapshot.
-            if memory.apply_instruction(&exec.text, pc, regs) == InstructionEffect::MaybeSyscall {
+            let effect = memory.apply_instruction(&exec.text, pc, regs);
+            if let InstructionEffect::Store {
+                addr: w_addr,
+                size: w_size,
+            } = effect
+                && in_body
+                && cur_line != 0
+            {
+                if let Some(frame) = stack.last() {
+                    self.record_locals(
+                        &debug.functions[frame.function],
+                        addr,
+                        regs,
+                        &memory,
+                        cur_line,
+                        Some((w_addr, w_size)),
+                    );
+                }
+            } else if effect == InstructionEffect::MaybeSyscall {
                 let next_continues = snapshots.get(i + 1).is_none_or(|n| n.pc() == pc + 1);
                 if next_continues && let Some(writes) = syscall_writes.next() {
                     for (at, bytes) in writes {
@@ -348,6 +413,8 @@ impl SourceRecorder<'_> {
         addr: u64,
         regs: &[u64; 12],
         memory: &ShadowMemory,
+        cur_line: u32,
+        written_range: Option<(u64, usize)>,
     ) {
         let chain = function.scope_chain(addr);
         let frame_start = chain
@@ -362,7 +429,16 @@ impl SourceRecorder<'_> {
                 scopes.extend(&chain);
             }
         }
-        let read = |at: u64, len: usize| memory.read(at, len).map(<[u8]>::to_vec);
+        let touched = std::cell::Cell::new(false);
+        let read = |at: u64, len: usize| {
+            if let Some((w_addr, w_len)) = written_range
+                && at < w_addr.saturating_add(w_len as u64)
+                && w_addr < at.saturating_add(len as u64)
+            {
+                touched.set(true);
+            }
+            memory.read(at, len).map(<[u8]>::to_vec)
+        };
         let state = MachineState {
             registers: regs,
             read_memory: &read,
@@ -370,10 +446,24 @@ impl SourceRecorder<'_> {
         };
         for scope in scopes {
             for var in &scope.variables {
+                if !var.is_parameter && var.decl_line != 0 {
+                    if cur_line < var.decl_line {
+                        continue;
+                    }
+                    if written_range.is_none() && cur_line == var.decl_line {
+                        continue;
+                    }
+                } else if written_range.is_some() {
+                    continue;
+                }
                 let Some(ty) = var.type_ref else { continue };
+                touched.set(false);
                 let Some(bytes) = self.debug.read_variable(function, var, addr, &state) else {
                     continue;
                 };
+                if written_range.is_some() && !touched.get() {
+                    continue;
+                }
                 let value = self.decode_value(ty, &bytes, memory, 0);
                 TraceWriter::register_variable_with_full_value(self.writer, &var.name, value);
             }

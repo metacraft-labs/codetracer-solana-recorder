@@ -30,8 +30,8 @@ pub struct ShadowMemory {
 pub enum InstructionEffect {
     /// No memory write (arithmetic, loads, jumps, internal calls, exit).
     None,
-    /// A store instruction; already applied.
-    Store,
+    /// A store instruction; already applied at `[addr .. addr + size)`.
+    Store { addr: u64, size: usize },
     /// A `call imm` that may have been a syscall.  Whether it was one is
     /// decided by the caller from where execution continued.
     MaybeSyscall,
@@ -95,7 +95,7 @@ impl ShadowMemory {
             insn.imm as u64
         };
         self.write(addr, &value.to_le_bytes()[..size]);
-        InstructionEffect::Store
+        InstructionEffect::Store { addr, size }
     }
 
     /// Store width in bytes, and whether the stored value comes from a
@@ -164,11 +164,17 @@ mod tests {
         regs[3] = 0xdead_beef_1234_5678;
         assert_eq!(
             mem.apply_instruction(&text, 0, &regs),
-            InstructionEffect::Store
+            InstructionEffect::Store {
+                addr: stack + 48,
+                size: 8
+            }
         );
         assert_eq!(
             mem.apply_instruction(&text, 1, &regs),
-            InstructionEffect::Store
+            InstructionEffect::Store {
+                addr: stack + 60,
+                size: 4
+            }
         );
         assert_eq!(mem.read(stack + 48, 8).unwrap(), &10u64.to_le_bytes());
         assert_eq!(

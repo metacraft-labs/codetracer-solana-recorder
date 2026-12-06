@@ -99,6 +99,7 @@ enum VarLocation {
 pub struct Variable {
     pub name: String,
     pub is_parameter: bool,
+    pub decl_line: u32,
     pub type_ref: Option<TypeRef>,
     location: Option<VarLocation>,
     encoding: gimli::Encoding,
@@ -824,9 +825,14 @@ impl Builder<'_> {
                         },
                         None => None,
                     };
+                    let decl_line = self
+                        .attr(ctx, &entry, gimli::DW_AT_decl_line)
+                        .and_then(|v| v.udata_value())
+                        .unwrap_or(0) as u32;
                     scope.variables.push(Variable {
                         name,
                         is_parameter: entry.tag() == gimli::DW_TAG_formal_parameter,
+                        decl_line,
                         type_ref: self.type_attr(ctx, &entry),
                         location,
                         encoding: ctx.unit.encoding(),

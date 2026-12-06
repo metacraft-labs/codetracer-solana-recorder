@@ -70,6 +70,10 @@ fn recording_keeping_copies() -> &'static Recording {
     RECORDING.get_or_init(|| build_and_record(&["-Zmir-opt-level=0"]))
 }
 
+/// `cargo-build-sbf` prepares a shared SDK directory on first use and races
+/// with itself when two builds start at once.
+static SBF_BUILD_LOCK: Mutex<()> = Mutex::new(());
+
 fn build_and_record(rustflags: &[&str]) -> Recording {
     {
         let cargo_build_sbf = find_on_path("cargo-build-sbf").unwrap_or_else(|| {
@@ -105,10 +109,7 @@ fn build_and_record(rustflags: &[&str]) -> Recording {
         .unwrap();
 
         let target_dir = crate_dir.join("target");
-        // cargo-build-sbf prepares a shared SDK directory on first use and
-        // races with itself when two builds start at once.
-        static BUILD_LOCK: Mutex<()> = Mutex::new(());
-        let _serialized = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serialized = SBF_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let build = Command::new(&cargo_build_sbf)
             .arg("--manifest-path")
             .arg(crate_dir.join("Cargo.toml"))
@@ -498,11 +499,12 @@ fn compute_is_recorded_as_a_frame_called_from_main() {
 /// through its DWARF location (`DW_OP_fbreg`), never the address of that
 /// slot.
 ///
-/// Values are those at the start of each step.  In the default build `a`'s
-/// DWARF scope (its lexical block) ends with the instruction that stores 10
-/// into it, so `a` is visible only at lines 15 and 14, before that store,
-/// when its slot still holds the zeroed stack's 0.  See
-/// `copies_kept_by_the_compiler_are_read_with_their_values` for `a` == 10.
+/// At line 14 (`let a: u64 = 10;`), the pre-store uninitialized read is
+/// suppressed and the post-store update records `a == 10` immediately once
+/// the store to `a`'s stack slot executes.  Because the compiler schedules
+/// line 15 before line 14 in the default build (`15 > decl_line 14`), line 15
+/// still sees the zero-initialized stack slot (`0`), followed by `10` at
+/// line 14.
 #[test]
 fn local_a_is_read_from_its_stack_slot() {
     let rec = recording();
@@ -523,8 +525,8 @@ fn local_a_is_read_from_its_stack_slot() {
         .collect();
     assert_eq!(
         a_by_line,
-        vec![(15, vec![Some(0)]), (14, vec![Some(0)]), (18, vec![]),],
-        "`a` per compute step (line, values): in scope, and still 0, until its store executes"
+        vec![(15, vec![Some(0)]), (14, vec![Some(10)]), (18, vec![]),],
+        "`a` per compute step (line, values): line 14 records 10 once its store executes"
     );
     assert_no_vm_addresses(&rec.trace);
 }
@@ -699,4 +701,167 @@ fn no_machine_registers_are_recorded_as_variables() {
         registers.is_empty(),
         "registers recorded as source variables: {registers:?}"
     );
+}
+
+/// Calling an unmapped compiler runtime helper (such as `__multi3` for 128-bit
+/// multiplication) must NOT pop the caller's frame on its `EXIT`, and a
+/// function's prologue header line (`decl_line`) and pre-store local slots must
+/// not surface uninitialized zero reads before the values are stored.
+#[test]
+fn unmapped_helper_exit_preserves_call_stack_and_post_store_locals() {
+    let cargo_build_sbf = find_on_path("cargo-build-sbf")
+        .unwrap_or_else(|| panic!("missing prerequisite: `cargo-build-sbf` is not on PATH."));
+
+    let scratch = tempfile::tempdir().expect("create scratch dir");
+    let crate_dir = scratch.path().join("sbf_u128_prog");
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"ct_solana_u128_test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [lib]\ncrate-type = [\"cdylib\"]\npath = \"src/lib.rs\"\n\n[dependencies]\n\n\
+         [profile.release]\nopt-level = 0\ndebug = true\nstrip = \"none\"\nlto = \"off\"\n\
+         overflow-checks = false\n\n[workspace]\n",
+    )
+    .unwrap();
+
+    // Line numbers in prog.rs are load-bearing:
+    //   1: #[inline(never)]
+    //   2: fn mul_and_add(x: u64, y: u64) -> u64 {
+    //   3:     let wide: u128 = (x as u128).wrapping_mul(y as u128);
+    //   4:     let narrowed: u64 = wide as u64;
+    //   5:     let result: u64 = narrowed.wrapping_add(7);
+    //   6:     result
+    //   7: }
+    let prog_path = scratch.path().join("prog.rs");
+    std::fs::write(
+        &prog_path,
+        "#[inline(never)]\n\
+         fn mul_and_add(x: u64, y: u64) -> u64 {\n\
+             let wide: u128 = (x as u128).wrapping_mul(y as u128);\n\
+             let narrowed: u64 = wide as u64;\n\
+             let result: u64 = narrowed.wrapping_add(7);\n\
+             result\n\
+         }\n",
+    )
+    .unwrap();
+    let prog_canonical = prog_path.canonicalize().unwrap();
+
+    std::fs::write(
+        crate_dir.join("src").join("lib.rs"),
+        format!(
+            "#![allow(dead_code, unused)]\ninclude!({:?});\n\n\
+             #[no_mangle]\npub extern \"C\" fn entrypoint(_input: *mut u8) -> u64 {{\n    \
+             let out = mul_and_add(core::hint::black_box(6), core::hint::black_box(7));\n    \
+             assert_eq!(out, 49);\n    \
+             0\n}}\n",
+            prog_canonical.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let target_dir = crate_dir.join("target");
+    let _serialized = SBF_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let build = Command::new(&cargo_build_sbf)
+        .arg("--manifest-path")
+        .arg(crate_dir.join("Cargo.toml"))
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .output()
+        .expect("run cargo-build-sbf");
+    assert!(
+        build.status.success(),
+        "cargo-build-sbf failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let elf = target_dir
+        .join("sbpf-solana-solana")
+        .join("release")
+        .join("ct_solana_u128_test.so");
+
+    let out_dir = scratch.path().join("trace");
+    let record = Command::new(env!("CARGO_BIN_EXE_codetracer-solana-recorder"))
+        .arg("record")
+        .arg(&elf)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .output()
+        .expect("run the recorder");
+    assert!(
+        record.status.success(),
+        "recorder failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&record.stdout),
+        String::from_utf8_lossy(&record.stderr)
+    );
+
+    let trace = DecodedTrace::read(&out_dir);
+    let mul_steps: Vec<&Step> = trace
+        .steps
+        .iter()
+        .filter(|s| s.path == prog_canonical)
+        .collect();
+    assert!(
+        !mul_steps.is_empty(),
+        "expected source steps inside mul_and_add"
+    );
+
+    // Prologue header line (line 2) must be skipped on entry, and steps after
+    // the u128 multiplication (lines 4, 5, 6) must still be attributed to
+    // `mul_and_add` (not popped by `__multi3`'s EXIT).
+    assert!(
+        mul_steps.iter().all(|s| s.line != 2),
+        "prologue header line 2 must be skipped; got lines {:?}",
+        mul_steps.iter().map(|s| s.line).collect::<Vec<_>>()
+    );
+    for expected_line in [4i64, 5, 7] {
+        assert!(
+            mul_steps
+                .iter()
+                .any(|s| s.line == expected_line && s.function.as_deref() == Some("mul_and_add")),
+            "step at line {expected_line} must remain inside `mul_and_add` after u128 multiply; got {:?}",
+            mul_steps
+                .iter()
+                .map(|s| (s.line, s.function.as_deref()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // `mul_and_add` must return 49 (not corrupted by an early pop inside __multi3).
+    let mul_frame = trace
+        .frames
+        .iter()
+        .find(|f| f.function == "mul_and_add")
+        .expect("mul_and_add frame must be present");
+    assert_eq!(
+        mul_frame.return_value.as_ref().and_then(int_value),
+        Some(49),
+        "mul_and_add must return 49; got {:?}",
+        mul_frame.return_value
+    );
+
+    // Parameters `x` and `y` must be 6 and 7 on entry (never uninitialized 0),
+    // and `narrowed` / `result` must never be recorded as uninitialized 0 on
+    // their declaration lines.
+    for step in &mul_steps {
+        for (name, val) in &step.vars {
+            if name == "x" {
+                assert_eq!(int_value(val), Some(6), "param x at line {}", step.line);
+            } else if name == "y" {
+                assert_eq!(int_value(val), Some(7), "param y at line {}", step.line);
+            } else if name == "narrowed" {
+                assert_eq!(
+                    int_value(val),
+                    Some(42),
+                    "local narrowed at line {}",
+                    step.line
+                );
+            } else if name == "result" {
+                assert_eq!(
+                    int_value(val),
+                    Some(49),
+                    "local result at line {}",
+                    step.line
+                );
+            }
+        }
+    }
 }
