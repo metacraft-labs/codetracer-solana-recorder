@@ -104,11 +104,6 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
-          # reprobuild v0.2.36 (37a109c4e1) on every leg. A leg whose OS/arch
-          # has a release archive installs `repro-version`; the others build
-          # `repro-build-pin` from source, so both name the same revision.
-          repro-version: v0.2.36
-          repro-build-pin: "37a109c4e1cf650e6eb79b11d9fadf6e49e64614"
           gh-token: ${{ steps.ci_token.outputs.token }}
           # A job-scoped broker re-mints the Nix GitHub credential while
           # setup and the build run, so it outlives the token's one hour.
