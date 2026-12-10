@@ -971,3 +971,59 @@ fn test_realistic_multi_account_program() {
         other => panic!("expected U64, got {:?}", other),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Pubkey rendering and decoder position
+// ---------------------------------------------------------------------------
+
+/// A decoded pubkey is shown in base58, the form Solana tools print, so it
+/// can be matched against an explorer or `solana account`. Leading zero bytes
+/// are each a leading `1`.
+#[test]
+fn test_pubkey_display_is_standard_base58() {
+    let token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+    let bytes: [u8; 32] = bs58::decode(token_program)
+        .into_vec()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(DecodedValue::Pubkey(bytes).display(), token_program);
+
+    assert_eq!(
+        DecodedValue::Pubkey([0u8; 32]).display(),
+        "11111111111111111111111111111111"
+    );
+
+    let mut leading_zeros = [0u8; 32];
+    for (i, b) in leading_zeros.iter_mut().enumerate().skip(2) {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(200);
+    }
+    let shown = DecodedValue::Pubkey(leading_zeros).display();
+    assert!(shown.starts_with("11"), "{shown}");
+    assert_eq!(shown, bs58::encode(leading_zeros).into_string());
+
+    // The same text is what a trace records for the field.
+    let mut writer = create_trace_writer("test", &[], TraceEventsFileFormat::Ctfs);
+    let type_ids = TypeIds::register(&mut *writer);
+    let field = DecodedField {
+        name: "mint".to_string(),
+        type_name: "publicKey".to_string(),
+        value: DecodedValue::Pubkey(bytes),
+    };
+    match decoded_to_value_record(&field, &type_ids) {
+        ValueRecord::String { text, .. } => assert_eq!(text, token_program),
+        other => panic!("expected String, got {other:?}"),
+    }
+}
+
+/// `remaining` is what the decoder has not read yet.
+#[test]
+fn test_remaining_is_the_unread_tail() {
+    let data = [7u8, 0, 0, 0, 0xAA, 0xBB];
+    let mut decoder = BorshDecoder::new(&data);
+    assert_eq!(decoder.remaining(), &data);
+    assert_eq!(decoder.read_u32().unwrap(), 7);
+    assert_eq!(decoder.remaining(), &[0xAA, 0xBB]);
+    decoder.skip(1).unwrap();
+    assert_eq!(decoder.remaining(), &[0xBB]);
+}
