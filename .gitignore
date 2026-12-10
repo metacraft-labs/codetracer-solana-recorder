@@ -1,5 +1,6 @@
 /target
 /test-programs/target
+/test-programs/solana-sdk/*/target
 .env
 .direnv
 

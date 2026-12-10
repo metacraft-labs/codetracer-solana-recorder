@@ -940,7 +940,7 @@ impl SourceRecorder<'_> {
     }
 }
 
-/// The trace event for a logging syscall, `None` for any other syscall.
+/// The trace event for a logging or invoking syscall, `None` for any other.
 ///
 /// Text logs (`sol_log_` from `msg!`, `sol_log_64_`, `sol_log_pubkey`) are
 /// the program's output, `Write` events tagged `SolanaMsg`.  The binary log
@@ -948,7 +948,9 @@ impl SourceRecorder<'_> {
 /// (`sol_log_compute_units_`, the units remaining when it ran) are not text
 /// the program wrote, so they are `TraceLogEvent`s with their own tags,
 /// `SolanaLogData` and `SolanaCompute`: a consumer can tell them apart from
-/// `msg!` output without parsing the content.
+/// `msg!` output without parsing the content.  A cross-program invocation
+/// (`sol_invoke_signed_rust`) is a `TraceLogEvent` tagged `SolanaCpi` that
+/// names the callee, its accounts and the instruction data.
 fn log_event(entry: &SyscallLogEntry) -> Option<(EventLogKind, &'static str, String)> {
     match entry.name.as_str() {
         "sol_log_data" => Some((
@@ -959,6 +961,11 @@ fn log_event(entry: &SyscallLogEntry) -> Option<(EventLogKind, &'static str, Str
         "sol_log_compute_units_" => Some((
             EventLogKind::TraceLogEvent,
             "SolanaCompute",
+            entry.payload.clone(),
+        )),
+        "sol_invoke_signed_rust" => Some((
+            EventLogKind::TraceLogEvent,
+            "SolanaCpi",
             entry.payload.clone(),
         )),
         name if name.starts_with("sol_log") => {

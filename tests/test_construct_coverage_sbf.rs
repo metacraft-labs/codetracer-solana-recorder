@@ -15,6 +15,13 @@
 //! DWARF reader, the trace writer and ct-print are the real ones.  The
 //! locals come from DWARF, never from the source text.
 //!
+//! The real-SDK programs in `test-programs/solana-sdk/` (`solana-program`
+//! with `solana-system-interface`, `spl-token`, `anchor-lang`) are whole
+//! crates, built `--locked` against their committed lockfiles, each with
+//! an `entrypoint` that builds its accounts.  The compute-unit test also
+//! runs its ELF in LiteSVM, which executes it in agave's own runtime: that
+//! is the reference the recorder is compared with, not a mock.
+//!
 //! Prerequisites: `cargo-build-sbf` on `PATH`, and `ct-print` built in the
 //! sibling `codetracer-trace-format-nim` checkout.  When either is missing
 //! the tests FAIL naming it; they never pass without having recorded
@@ -165,6 +172,92 @@ fn record_fixture_with_elf(fixture: &str, entry: &str) -> (Value, Vec<u8>) {
     let elf = std::fs::read(&elf).unwrap_or_else(|e| panic!("read {}: {e}", elf.display()));
     recordings.insert(key, (doc.clone(), elf.clone()));
     (doc, elf)
+}
+
+/// Build the real-SDK fixture crate `test-programs/solana-sdk/<name>` with
+/// `cargo-build-sbf` (`--locked`, against its committed `Cargo.lock`),
+/// record its ELF and return ct-print's `--full` document.  Each crate
+/// has its own `entrypoint` that builds the accounts and instruction data
+/// (the `record` command passes none) and calls the program with them.
+fn record_sdk_crate(name: &str) -> Value {
+    let mut recordings = RECORDINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let key = format!("sdk\0{name}");
+    if let Some(recording) = recordings.get(&key) {
+        return recording.0.clone();
+    }
+    let cargo_build_sbf = find_on_path("cargo-build-sbf").unwrap_or_else(|| {
+        panic!(
+            "missing prerequisite: `cargo-build-sbf` is not on PATH. These tests compile real \
+             Solana programs; run them inside the repo's dev shell (`nix develop`), which \
+             provides it."
+        )
+    });
+    let ct_print = ct_print();
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test-programs")
+        .join("solana-sdk")
+        .join(name)
+        .join("Cargo.toml");
+    // Kept between runs (under `target/`), so the SDK is compiled once.
+    let target_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("solana-sdk")
+        .join(name);
+    let build = Command::new(&cargo_build_sbf)
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .args(["--", "--locked"])
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env_remove("RUSTFLAGS")
+        .output()
+        .expect("run cargo-build-sbf");
+    assert!(
+        build.status.success(),
+        "cargo-build-sbf failed for {name}:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let elf = target_dir
+        .join("sbpf-solana-solana")
+        .join("release")
+        .join(format!("{name}.so"));
+    assert!(elf.is_file(), "no unstripped ELF at {}", elf.display());
+
+    let scratch = tempfile::tempdir().expect("create scratch dir");
+    let out_dir = scratch.path().join("trace");
+    let record = Command::new(env!("CARGO_BIN_EXE_codetracer-solana-recorder"))
+        .arg("record")
+        .arg(&elf)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .output()
+        .expect("run the recorder");
+    assert!(
+        record.status.success(),
+        "recorder failed for {name}:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&record.stdout),
+        String::from_utf8_lossy(&record.stderr)
+    );
+    let ct = std::fs::read_dir(&out_dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", out_dir.display()))
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "ct"))
+        .unwrap_or_else(|| panic!("no .ct container in {}", out_dir.display()));
+    let output = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct)
+        .output()
+        .expect("run ct-print --full");
+    assert!(
+        output.status.success(),
+        "ct-print --full failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: Value =
+        serde_json::from_slice(&output.stdout).expect("ct-print --full must emit valid JSON");
+    let elf = std::fs::read(&elf).unwrap_or_else(|e| panic!("read {}: {e}", elf.display()));
+    recordings.insert(key, (doc.clone(), elf));
+    doc
 }
 
 // ===========================================================================
@@ -1080,4 +1173,188 @@ fn test_compute_units_match_agave_cost_table() {
         Some(&6),
         "sol_memcmp_ result, as agave stores it"
     );
+}
+
+// ===========================================================================
+// Real SDK crates: CPI, SPL Token, Anchor
+// ===========================================================================
+
+/// The steps of the crate's own `src/lib.rs` (ct-print strips paths to
+/// basenames, so match the crate directory too when it is kept).
+fn sdk_steps<'a>(doc: &'a Value, function: &str) -> Vec<&'a Value> {
+    events(doc)
+        .iter()
+        .filter(|e| e["kind"] == "step" && e["function"] == function)
+        .filter(|e| e["path"].as_str().is_some_and(|p| basename(p) == "lib.rs"))
+        .collect()
+}
+
+/// The last value `name` had at a step of `function` in the crate.
+fn sdk_last_value<'a>(doc: &'a Value, function: &str, name: &str) -> (&'a Value, String) {
+    sdk_steps(doc, function)
+        .into_iter()
+        .rev()
+        .find_map(|step| {
+            step["vars"]
+                .as_array()?
+                .iter()
+                .find(|v| v["varname"] == name)
+                .map(|v| {
+                    (
+                        &v["value"],
+                        v["type_name"].as_str().unwrap_or("").to_string(),
+                    )
+                })
+        })
+        .unwrap_or_else(|| panic!("no `{name}` recorded in {function}"))
+}
+
+/// The `SolanaCpi` events: what the program asked to invoke.
+fn cpi_events(doc: &Value) -> Vec<String> {
+    io_events(doc)
+        .into_iter()
+        .filter(|(kind, tag, _)| kind == "TraceLogEvent" && tag == "SolanaCpi")
+        .map(|(_, _, text)| text)
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `solana_program::program::invoke_signed` of the System Program's
+/// `CreateAccount` (`solana_system_interface`), signed by the
+/// `find_program_address` PDA of `[b"vault", payer]`.  The invocation is a
+/// `TraceLogEvent` tagged `SolanaCpi` naming the System Program, the payer
+/// and the PDA as signing writable accounts, and the instruction data:
+/// the `CreateAccount` discriminator (0, a little-endian u32), then
+/// lamports, space and owner.  The PDA and its bump are typed locals with
+/// the values agave's derivation gives.  `record` does not run the callee
+/// (no ledger), so the program stops at the invocation, which is the last
+/// event of the trace.
+#[test]
+fn test_cpi_invoke_signed_real_sdk() {
+    let doc = record_sdk_crate("cpi_invoke_signed");
+    let program_id = solana_address::Address::new_from_array([7; 32]);
+    let payer = [1u8; 32];
+    let (pda, bump) =
+        solana_address::Address::find_program_address(&[b"vault", &payer], &program_id);
+    let pda_text = pda.to_string();
+
+    let (value, ty) = sdk_last_value(&doc, "process_instruction", "bump");
+    assert_eq!(ty, "u8", "bump's type");
+    assert_eq!(int(value), i64::from(bump), "the PDA bump");
+    let (value, ty) = sdk_last_value(&doc, "process_instruction", "pda");
+    assert_eq!(ty, "Address", "pda's type");
+    assert_eq!(value["text"], pda_text.as_str(), "the PDA, base58");
+
+    let mut data = vec![0u8, 0, 0, 0]; // SystemInstruction::CreateAccount
+    data.extend(1_000_000u64.to_le_bytes());
+    data.extend(64u64.to_le_bytes());
+    data.extend([7u8; 32]);
+    let expected = format!(
+        "program=11111111111111111111111111111111 accounts=[{}:signer:writable,\
+         {pda_text}:signer:writable] data={} signer_seeds=1",
+        ONES_KEY,
+        hex(&data)
+    );
+    assert_eq!(cpi_events(&doc), [expected], "the CPI");
+    let io = io_events(&doc);
+    assert_eq!(
+        io.last().map(|e| e.1.as_str()),
+        Some("SolanaCpi"),
+        "the invocation ends the recording: {io:?}"
+    );
+}
+
+/// `spl_token::instruction::transfer(.., amount)` sent with
+/// `solana_program::program::invoke`: a `SolanaCpi` event naming the token
+/// program, source and destination writable, the authority signing, and
+/// the instruction data `[3, amount as u64 LE]` (3 is `Transfer`).
+/// `amount` is a `u64` local.
+#[test]
+fn test_spl_token_transfer_real_sdk() {
+    let doc = record_sdk_crate("spl_token_transfer");
+    let (value, ty) = sdk_last_value(&doc, "process_instruction", "amount");
+    assert_eq!(ty, "u64", "amount's type");
+    assert_eq!(int(value), 1_000, "amount");
+
+    let mut data = vec![3u8]; // TokenInstruction::Transfer
+    data.extend(1_000u64.to_le_bytes());
+    let authority = solana_address::Address::new_from_array([3; 32]).to_string();
+    let expected = format!(
+        "program=TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA accounts=[{ONES_KEY}:writable,\
+         {TWOS_KEY}:writable,{authority}:signer] data={} signer_seeds=0",
+        hex(&data)
+    );
+    assert_eq!(cpi_events(&doc), [expected], "the CPI");
+    let io = io_events(&doc);
+    assert_eq!(
+        io.first().map(|e| e.2.as_str()),
+        Some("transferring 1000 tokens"),
+        "msg! before the CPI: {io:?}"
+    );
+}
+
+/// An Anchor program (`anchor-lang`) dispatching `initialize` through the
+/// framework's generated code: `entry`, `try_entry`, `dispatch`, then the
+/// `#[program]` shim, which is also named `initialize` and steps on the
+/// `#[program]` line (15), calls the user's handler.  The handler is its
+/// own call, named `initialize`, stepping on its body lines (20-23), with
+/// `ctx: Context<Initialize>` a typed `Struct` local whose first field is
+/// the program id, and `value` the instruction argument (42).  Anchor logs
+/// the instruction name, the handler its `msg!`, and the program returns.
+#[test]
+fn test_anchor_program_real_sdk() {
+    let doc = record_sdk_crate("anchor_program");
+    let calls: Vec<&Value> = events(&doc)
+        .iter()
+        .filter(|e| e["kind"] == "call_entry" && e["function"] == "initialize")
+        .collect();
+    assert_eq!(calls.len(), 2, "the shim and the handler: {calls:?}");
+    let depth = |c: &Value| c["depth"].as_u64().unwrap();
+    assert_eq!(
+        depth(calls[1]),
+        depth(calls[0]) + 1,
+        "the shim calls the handler"
+    );
+    let lines_at = |d: u64| -> std::collections::BTreeSet<u64> {
+        sdk_steps(&doc, "initialize")
+            .into_iter()
+            .filter(|s| s["depth"].as_u64() == Some(d))
+            .map(|s| s["line"].as_u64().unwrap())
+            .collect()
+    };
+    let handler = lines_at(depth(calls[1]));
+    for line in 20..=23 {
+        assert!(
+            handler.contains(&line),
+            "handler steps on {line}: {handler:?}"
+        );
+    }
+    let shim = lines_at(depth(calls[0]));
+    assert!(shim.contains(&15), "the shim steps on #[program]: {shim:?}");
+    assert!(
+        shim.iter().all(|l| !(20..=23).contains(l)),
+        "the shim never steps in the handler's body: {shim:?}"
+    );
+
+    let (ctx, ty) = sdk_last_value(&doc, "initialize", "ctx");
+    assert_eq!(ty, "Context<anchor_program::Initialize>", "ctx's type");
+    assert_eq!(ctx["kind"], "Struct", "ctx is a Struct: {ctx}");
+    assert_eq!(
+        deref(&ctx["field_values"][0])["text"],
+        "Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS",
+        "Context::program_id: {ctx}"
+    );
+    let (value, ty) = sdk_last_value(&doc, "initialize", "value");
+    assert_eq!((int(value), ty.as_str()), (42, "u64"), "value");
+
+    let logs: Vec<String> = io_events(&doc)
+        .into_iter()
+        .filter(|e| e.1 == "SolanaMsg")
+        .map(|e| e.2)
+        .collect();
+    assert_eq!(logs, ["Instruction: Initialize", "initialized with 42"]);
+    assert!(cpi_events(&doc).is_empty(), "no CPI");
 }

@@ -64,7 +64,8 @@ solana-program-runtime = "4.3"
 solana-transaction-context = "4.3"
 agave-feature-set = "4.3"
 solana-account = "4"
-solana-address = "2"
+# `curve25519`: program-derived addresses for the PDA syscalls.
+solana-address = { version = "2", features = ["curve25519"] }
 solana-sdk-ids = "3"
 solana-clock = "3"
 solana-transaction-error = { version = "3", features = ["serde"] }

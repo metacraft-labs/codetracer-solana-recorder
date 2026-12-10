@@ -1,0 +1,22 @@
+[package]
+name = "spl_token_transfer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+solana-program = "=6.0.0"
+spl-token = { version = "=9.0.0", features = ["no-entrypoint"] }
+
+[profile.release]
+opt-level = 0
+debug = true
+strip = "none"
+lto = "off"
+overflow-checks = true
+
+[workspace]

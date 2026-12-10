@@ -731,6 +731,201 @@ declare_builtin_function!(
     }
 );
 
+/// The seeds of a program-address syscall: ``seeds_len`` ``&[u8]``
+/// descriptors at ``seeds_addr``, with agave's limits (at most
+/// ``MAX_SEEDS`` seeds of at most ``MAX_SEED_LEN`` bytes, else
+/// ``BadSeeds``), and the 32-byte program id at ``program_id_addr``.
+fn read_seeds_and_program_id(
+    memory_mapping: &MemoryMapping,
+    seeds_addr: u64,
+    seeds_len: u64,
+    program_id_addr: u64,
+) -> Result<(Vec<Vec<u8>>, solana_address::Address), Box<dyn std::error::Error>> {
+    let descriptors = read_slice(memory_mapping, seeds_addr, seeds_len.saturating_mul(16))?;
+    if seeds_len > solana_address::MAX_SEEDS as u64 {
+        return Err(syscall_error("BadSeeds(MaxSeedLengthExceeded)"));
+    }
+    let mut seeds = Vec::with_capacity(descriptors.len() / 16);
+    for d in descriptors.chunks_exact(16) {
+        let addr = u64::from_le_bytes(d[..8].try_into().unwrap());
+        let len = u64::from_le_bytes(d[8..].try_into().unwrap());
+        if len > solana_address::MAX_SEED_LEN as u64 {
+            return Err(syscall_error("BadSeeds(MaxSeedLengthExceeded)"));
+        }
+        seeds.push(read_slice(memory_mapping, addr, len)?);
+    }
+    let program_id: [u8; 32] = read_slice(memory_mapping, program_id_addr, 32)?
+        .try_into()
+        .expect("32 bytes read");
+    Ok((seeds, solana_address::Address::new_from_array(program_id)))
+}
+
+/// Write ``bytes`` at ``vm_addr`` in the program's memory and note the
+/// write for the recorder's shadow memory, against the syscall last
+/// ``push``ed (so push the syscall's log entry first).
+fn write_bytes(
+    ctx: &mut crate::executor::RecorderContext,
+    vm_addr: u64,
+    bytes: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let host = match ctx
+        .memory_mapping
+        .map(AccessType::Store, vm_addr, bytes.len() as u64)
+    {
+        solana_sbpf::error::ProgramResult::Ok(a) => a,
+        solana_sbpf::error::ProgramResult::Err(e) => return Err(Box::new(e)),
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), host as *mut u8, bytes.len());
+    }
+    ctx.syscall_state().record_write(vm_addr, bytes);
+    Ok(())
+}
+
+declare_builtin_function!(
+    /// ``sol_create_program_address(seeds_ptr, seeds_len, program_id_ptr,
+    /// address_ptr)`` -- the program-derived address of the seeds, written
+    /// to ``address_ptr``; returns 1 when the seeds give a point on the
+    /// curve (no PDA).  Charged ``create_program_address_units``, as agave.
+    SyscallSolCreateProgramAddress,
+    fn rust(
+        ctx: &mut crate::executor::RecorderContext,
+        seeds_addr: u64,
+        seeds_len: u64,
+        program_id_addr: u64,
+        address_addr: u64,
+        _e: u64,
+    ) -> Result<u64, Box<dyn std::error::Error>> {
+        charge(ctx, cost().create_program_address_units)?;
+        let (seeds, program_id) =
+            read_seeds_and_program_id(&ctx.memory_mapping, seeds_addr, seeds_len, program_id_addr)?;
+        let seeds: Vec<&[u8]> = seeds.iter().map(Vec::as_slice).collect();
+        let Ok(address) = solana_address::Address::create_program_address(&seeds, &program_id)
+        else {
+            ctx.syscall_state()
+                .push("sol_create_program_address", "no address".to_string());
+            return Ok(1);
+        };
+        ctx.syscall_state().push(
+            "sol_create_program_address",
+            crate::account_decoder::bs58_encode(address.as_ref()),
+        );
+        write_bytes(ctx, address_addr, address.as_ref())?;
+        Ok(0)
+    }
+);
+
+declare_builtin_function!(
+    /// ``sol_try_find_program_address(seeds_ptr, seeds_len,
+    /// program_id_ptr, address_ptr, bump_ptr)`` -- the first bump, from 255
+    /// down, whose seeds give a program-derived address; the address and
+    /// the bump are written to ``address_ptr`` and ``bump_ptr``.  As in
+    /// agave, each failed bump costs ``create_program_address_units``
+    /// again, and 1 is returned when no bump works.
+    SyscallSolTryFindProgramAddress,
+    fn rust(
+        ctx: &mut crate::executor::RecorderContext,
+        seeds_addr: u64,
+        seeds_len: u64,
+        program_id_addr: u64,
+        address_addr: u64,
+        bump_addr: u64,
+    ) -> Result<u64, Box<dyn std::error::Error>> {
+        let units = cost().create_program_address_units;
+        charge(ctx, units)?;
+        let (seeds, program_id) =
+            read_seeds_and_program_id(&ctx.memory_mapping, seeds_addr, seeds_len, program_id_addr)?;
+        let mut bump = [u8::MAX];
+        for _ in 0..u8::MAX {
+            let mut with_bump: Vec<&[u8]> = seeds.iter().map(Vec::as_slice).collect();
+            with_bump.push(&bump);
+            if let Ok(address) =
+                solana_address::Address::create_program_address(&with_bump, &program_id)
+            {
+                ctx.syscall_state().push(
+                    "sol_try_find_program_address",
+                    format!(
+                        "{} bump={}",
+                        crate::account_decoder::bs58_encode(address.as_ref()),
+                        bump[0]
+                    ),
+                );
+                write_bytes(ctx, bump_addr, &bump)?;
+                write_bytes(ctx, address_addr, address.as_ref())?;
+                return Ok(0);
+            }
+            bump[0] = bump[0].saturating_sub(1);
+            charge(ctx, units)?;
+        }
+        ctx.syscall_state()
+            .push("sol_try_find_program_address", "no bump".to_string());
+        Ok(1)
+    }
+);
+
+declare_builtin_function!(
+    /// ``sol_invoke_signed_rust(instruction_ptr, account_infos_ptr,
+    /// account_infos_len, signers_seeds_ptr, signers_seeds_len)`` -- a
+    /// cross-program invocation.  ``record`` runs one program with no
+    /// ledger, so it cannot run the callee: the handler charges agave's
+    /// ``invoke_units``, records the instruction (callee program id, its
+    /// accounts with signer/writable flags, its data in hex, which starts
+    /// with the callee's instruction discriminator) and stops the program
+    /// with an error saying the invocation was not executed.  It never
+    /// pretends the callee succeeded.  (Replaying a transaction follows
+    /// the callee in agave's own runtime.)
+    SyscallSolInvokeSignedRust,
+    fn rust(
+        ctx: &mut crate::executor::RecorderContext,
+        instruction_addr: u64,
+        _account_infos_addr: u64,
+        _account_infos_len: u64,
+        _signers_seeds_addr: u64,
+        signers_seeds_len: u64,
+    ) -> Result<u64, Box<dyn std::error::Error>> {
+        charge(ctx, cost().invoke_units)?;
+        // `StableInstruction`: accounts and data as (addr, cap, len)
+        // vectors, then the 32-byte program id.
+        let ix = read_slice(&ctx.memory_mapping, instruction_addr, 80)?;
+        let word = |i: usize| u64::from_le_bytes(ix[8 * i..8 * i + 8].try_into().unwrap());
+        let (accounts_addr, accounts_len) = (word(0), word(2));
+        let (data_addr, data_len) = (word(3), word(5));
+        let program_id = &ix[48..80];
+        // `AccountMeta`: the 32-byte key, `is_signer`, `is_writable`.
+        let metas = read_slice(
+            &ctx.memory_mapping,
+            accounts_addr,
+            accounts_len.saturating_mul(34),
+        )?;
+        let data = read_slice(&ctx.memory_mapping, data_addr, data_len)?;
+        let accounts: Vec<String> = metas
+            .chunks_exact(34)
+            .map(|m| {
+                let flags = match (m[32] != 0, m[33] != 0) {
+                    (true, true) => ":signer:writable",
+                    (true, false) => ":signer",
+                    (false, true) => ":writable",
+                    (false, false) => "",
+                };
+                format!("{}{flags}", crate::account_decoder::bs58_encode(&m[..32]))
+            })
+            .collect();
+        let program = crate::account_decoder::bs58_encode(program_id);
+        ctx.syscall_state().push(
+            "sol_invoke_signed_rust",
+            format!(
+                "program={program} accounts=[{}] data={} signer_seeds={signers_seeds_len}",
+                accounts.join(","),
+                data.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            ),
+        );
+        Err(syscall_error(&format!(
+            "cross-program invocation of {program} not executed: `record` runs one program \
+             without a ledger; replay a transaction to follow the callee"
+        )))
+    }
+);
+
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
@@ -762,6 +957,9 @@ pub fn register(
     SyscallSolMemcmp::register(&mut loader, "sol_memcmp_")?;
     SyscallSolAllocFree::register(&mut loader, "sol_alloc_free_")?;
     SyscallSolSha256::register(&mut loader, "sol_sha256")?;
+    SyscallSolCreateProgramAddress::register(&mut loader, "sol_create_program_address")?;
+    SyscallSolTryFindProgramAddress::register(&mut loader, "sol_try_find_program_address")?;
+    SyscallSolInvokeSignedRust::register(&mut loader, "sol_invoke_signed_rust")?;
     Ok(loader)
 }
 
@@ -785,11 +983,11 @@ mod tests {
         let loader = BuiltinProgram::<crate::executor::RecorderContext>::new_loader(config.clone());
         let loader = register(loader).expect("register should not error");
         let registry = loader.get_function_registry();
-        // 13 syscalls declared above.
+        // 16 syscalls declared above.
         assert_eq!(
             registry.iter().count(),
-            13,
-            "register should add exactly the 13 declared syscalls"
+            16,
+            "register should add exactly the 16 declared syscalls"
         );
         // Spot-check a few names by their hash.
         for name in ["sol_log_", "sol_panic_", "sol_memcpy_"] {

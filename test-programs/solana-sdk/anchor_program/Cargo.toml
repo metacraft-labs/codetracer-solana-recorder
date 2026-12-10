@@ -1,0 +1,34 @@
+[package]
+name = "anchor_program"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# `entrypoint` below builds the accounts and calls Anchor's `entry`, so the
+# `#[program]` macro must not emit its own entrypoint.
+default = ["no-entrypoint"]
+no-entrypoint = []
+cpi = ["no-entrypoint"]
+no-idl = []
+no-log-ix-name = []
+anchor-debug = []
+custom-heap = []
+custom-panic = []
+idl-build = ["anchor-lang/idl-build"]
+
+[dependencies]
+anchor-lang = "=1.2.2"
+
+[profile.release]
+opt-level = 0
+debug = true
+strip = "none"
+lto = "off"
+overflow-checks = true
+
+[workspace]
