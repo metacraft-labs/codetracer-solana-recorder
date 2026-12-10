@@ -658,9 +658,17 @@ fn test_instruction_enum_dispatch_variant_kinds_present() {
 
 const PDA_FIXTURE: &str = "pda_derivation_test.rs";
 
+/// Base58 of `[0u8; 32]`, `[1u8; 32]`, `[2u8; 32]` and `[7u8; 32]`,
+/// computed independently of the recorder's encoder.
+const ZERO_KEY: &str = "11111111111111111111111111111111";
+const ONES_KEY: &str = "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi";
+const TWOS_KEY: &str = "8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR";
+const SEVENS_KEY: &str = "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx";
+
 /// `find_program_address(&[b"vault", user.as_ref()], program_id)` is a
 /// call/return pair whose `seeds` parameter is a slice of byte slices;
-/// the bump byte is an `Int`.
+/// the bump byte is an `Int` and the returned address (and every other
+/// `Pubkey`) a base58 `String`.
 #[test]
 fn test_pda_derivation_test_seeds_and_bump_recorded() {
     let doc = record_fixture(
@@ -735,11 +743,68 @@ fn test_pda_derivation_test_seeds_and_bump_recorded() {
         .iter()
         .map(|s| ints(s, true))
         .collect();
+    let key = |v: &Value| {
+        let v = deref(v);
+        assert_eq!(v["kind"], "String", "a Pubkey as base58, got {v}");
+        assert_eq!(type_name(&doc, v), "Pubkey");
+        v["text"].as_str().unwrap().to_string()
+    };
+    // `[7u8; 32]`, what find_program_address returns; the caller's `user` and
+    // `program_id` are `[1u8; 32]` and `[2u8; 32]`.
+    assert_eq!(key(last_value(&doc, PDA_FIXTURE, "pda")), SEVENS_KEY);
+    assert_eq!(key(last_value(&doc, PDA_FIXTURE, "user")), ONES_KEY);
+    assert_eq!(key(last_value(&doc, PDA_FIXTURE, "program_id")), TWOS_KEY);
     assert_eq!(
         verify,
         [vault, user, vec![253]],
         "`verify_seeds: [&[u8]; 3]`"
     );
+}
+
+/// Code `#[derive]` generates is located on the attribute's line, and its
+/// per-field work on the field: the derived `PartialEq::eq` of `Pubkey`
+/// (`#[derive(.., PartialEq, Eq)]` on line 24, its one field on line 25)
+/// steps on lines 24 and 25, where a debugger stops when stepping into it.
+#[test]
+fn test_derive_generated_code_steps_on_attribute_line() {
+    let doc = record_fixture(
+        PDA_FIXTURE,
+        "fixture::keys_match(&fixture::Pubkey::new_from_array([1u8; 32]), \
+         &fixture::Pubkey::new_from_array([1u8; 32]))",
+    );
+    let mut stack: Vec<&str> = Vec::new();
+    let mut eq_lines = Vec::new();
+    for e in events(&doc) {
+        match e["kind"].as_str() {
+            Some("call_entry") => stack.push(e["function"].as_str().unwrap_or("")),
+            Some("call_exit") => {
+                stack.pop().expect("a call_exit without its call_entry");
+            }
+            Some("step") if stack.last() == Some(&"eq") => {
+                let path = e["path"].as_str().unwrap_or("");
+                eq_lines.push((basename(path).to_string(), e["line"].as_u64().unwrap()));
+            }
+            _ => {}
+        }
+    }
+    eq_lines.dedup();
+    assert!(!eq_lines.is_empty(), "the derived eq is a frame with steps");
+    let lines: Vec<u64> = eq_lines.iter().map(|(_, line)| *line).collect();
+    assert!(
+        eq_lines.iter().all(|(file, _)| file == PDA_FIXTURE) && lines.contains(&24),
+        "derived eq steps on the #[derive] line 24, got {eq_lines:?}"
+    );
+    assert!(
+        lines.iter().all(|line| *line == 24 || *line == 25),
+        "derived eq steps only on the attribute and field lines, got {eq_lines:?}"
+    );
+    let result = events(&doc)
+        .iter()
+        .find(|e| e["kind"] == "call_exit" && e["function"] == "keys_match")
+        .map(|e| &e["return_value"])
+        .expect("keys_match returns");
+    assert_eq!(result["kind"], "Bool");
+    assert_eq!(result["b"], true, "equal keys");
 }
 
 // ===========================================================================
@@ -788,8 +853,8 @@ const NESTED_FIXTURE: &str = "nested_struct_test.rs";
 
 /// `Outer { inner: Inner { count: 7, label: "hi" }, items: vec![1, 2, 3],
 /// owner: Pubkey::default() }`: the nested struct is a `Struct`, the
-/// `&str` a `String`, the `Vec` a `Sequence` and the `Pubkey` a `Struct`
-/// over its 32-byte array.
+/// `&str` a `String`, the `Vec` a `Sequence` and the `Pubkey` a `String`
+/// of its base58 text.
 #[test]
 fn test_nested_struct_test_full_field_decoding() {
     let doc = record_fixture(NESTED_FIXTURE, "fixture::process_instruction()");
@@ -807,13 +872,10 @@ fn test_nested_struct_test_full_field_decoding() {
 
     assert_eq!(ints(items, false), [1, 2, 3], "`items: Vec<u64>`");
 
-    assert_eq!(owner["kind"], "Struct");
+    // A `Pubkey` is its base58 text, as the chain shows it.
+    assert_eq!(owner["kind"], "String", "`owner: Pubkey`, got {owner}");
     assert_eq!(type_name(&doc, owner), "Pubkey");
-    assert_eq!(
-        ints(&owner["field_values"][0], false),
-        vec![0; 32],
-        "Pubkey::default()"
-    );
+    assert_eq!(owner["text"], ZERO_KEY, "Pubkey::default()");
 }
 
 // ===========================================================================

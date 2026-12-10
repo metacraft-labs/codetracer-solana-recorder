@@ -610,6 +610,9 @@ impl SourceRecorder<'_> {
                 if let Some(value) = self.fat_pointer_value(&name, &members, bytes, memory, depth) {
                     return value;
                 }
+                if let Some(value) = self.address_value(&name, &members, bytes) {
+                    return value;
+                }
                 if let Some(value) = self.vector_value(ty, &name, &members, bytes, memory, depth) {
                     return value;
                 }
@@ -717,6 +720,37 @@ impl SourceRecorder<'_> {
             r.push_str("..");
         }
         ValueRecord::Raw { r, type_id }
+    }
+
+    /// A Solana address (`Pubkey`, or `Address` that newer SDKs alias it
+    /// to) as its base58 text, as the chain shows it: a 32-byte structure
+    /// of that name whose one member is a `[u8; 32]`.
+    fn address_value(
+        &mut self,
+        name: &str,
+        members: &[(String, u64, Option<TypeRef>)],
+        bytes: &[u8],
+    ) -> Option<ValueRecord> {
+        if name != "Pubkey" && name != "Address" {
+            return None;
+        }
+        let [(_, 0, Some(array))] = members else {
+            return None;
+        };
+        let Some(TypeDesc::Array {
+            element: Some(element),
+            count: Some(32),
+            ..
+        }) = self.debug.types.get(*array)
+        else {
+            return None;
+        };
+        if self.debug.type_size(*element) != Some(1) {
+            return None;
+        }
+        let text = crate::account_decoder::bs58_encode(slice_at(bytes, 0, 32)?);
+        let type_id = self.named_type(TypeKind::String, name);
+        Some(ValueRecord::String { text, type_id })
     }
 
     /// `&str` and `&[T]` as the text or the elements they point at.

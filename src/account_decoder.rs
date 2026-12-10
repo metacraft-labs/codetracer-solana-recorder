@@ -152,40 +152,11 @@ impl DecodedValue {
     }
 }
 
-/// Minimal base58 encoder (no external dependency needed).
-fn bs58_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-
-    if bytes.is_empty() {
-        return String::new();
-    }
-
-    // Count leading zeros.
-    let leading_zeros = bytes.iter().take_while(|&&b| b == 0).count();
-
-    // Convert to base58 using big-integer division.
-    let mut digits: Vec<u8> = Vec::new();
-    for &byte in bytes {
-        let mut carry = byte as u32;
-        for d in digits.iter_mut() {
-            carry += (*d as u32) * 256;
-            *d = (carry % 58) as u8;
-            carry /= 58;
-        }
-        while carry > 0 {
-            digits.push((carry % 58) as u8);
-            carry /= 58;
-        }
-    }
-
-    let mut result = String::with_capacity(leading_zeros + digits.len());
-    for _ in 0..leading_zeros {
-        result.push(ALPHABET[0] as char);
-    }
-    for &d in digits.iter().rev() {
-        result.push(ALPHABET[d as usize] as char);
-    }
-    result
+/// The base58 text of `bytes`, how Solana shows an address (a `Pubkey`).
+/// The one encoder the recorder uses for addresses, wherever they are
+/// decoded from (account data or a program's DWARF-described locals).
+pub fn bs58_encode(bytes: &[u8]) -> String {
+    bs58::encode(bytes).into_string()
 }
 
 // ---------------------------------------------------------------------------

@@ -65,3 +65,10 @@ pub fn derive_vault_pda(user: &Pubkey, program_id: &Pubkey) -> u8 {
     let _ = pda;
     bump
 }
+
+/// Compares two keys with the derived `PartialEq`, whose code rustc places
+/// on the `#[derive(..)]` line of `Pubkey`.  Kept below the lines the
+/// source-pattern tests pin.
+pub fn keys_match(a: &Pubkey, b: &Pubkey) -> bool {
+    a == b
+}
