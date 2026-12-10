@@ -33,11 +33,14 @@ use crate::recorder::read_line_lengths_for_path;
 use crate::register_trace::parse_regs_file;
 use crate::sbf_memory::{InstructionEffect, ShadowMemory, decode};
 use crate::source_debug::{Function, MachineState, Scope, SourceDebugInfo, TypeDesc, TypeRef};
+use crate::syscalls::SyscallLogEntry;
 
 /// Nesting limit when decoding aggregate values (and pointer chains).
 const MAX_VALUE_DEPTH: u32 = 6;
 /// Longest array rendered element by element.
 const MAX_ARRAY_ELEMENTS: u64 = 64;
+/// Longest `&str` rendered as text.
+const MAX_STRING_BYTES: u64 = 4096;
 
 /// Whether `debug` describes the code `exec` ran, i.e. whether a
 /// source-level recording is possible.
@@ -245,11 +248,18 @@ impl SourceRecorder<'_> {
             {
                 cur_line = position.line;
                 let skip_prologue = if let Some(frame) = stack.last_mut() {
-                    let decl = debug.functions[frame.function].decl_line;
+                    let function = &debug.functions[frame.function];
+                    let decl = function.decl_line;
+                    // A one-line function's body is on its header line, so
+                    // waiting to leave that line would hide all of it: its
+                    // prologue ends at the first instruction that is not a
+                    // spill to the stack.
+                    let spilling = !function.single_line || memory.is_store(&exec.text, pc);
                     if !frame.entered_body
                         && decl != 0
                         && position.line == decl
                         && frame.inlined.is_empty()
+                        && spilling
                     {
                         true
                     } else {
@@ -324,14 +334,9 @@ impl SourceRecorder<'_> {
                     // its output: an event at the step that made the call,
                     // as the register-trace recorder writes it.
                     if let Some(entry) = syscall_log.next()
-                        && entry.name.starts_with("sol_log")
+                        && let Some((kind, tag, content)) = log_event(entry)
                     {
-                        TraceWriter::register_special_event(
-                            self.writer,
-                            EventLogKind::Write,
-                            "SolanaMsg",
-                            &entry.payload,
-                        );
+                        TraceWriter::register_special_event(self.writer, kind, tag, &content);
                     }
                 }
             }
@@ -528,6 +533,7 @@ impl SourceRecorder<'_> {
             Some(TypeDesc::Pointer { .. }) => TypeKind::Pointer,
             Some(TypeDesc::Struct { .. }) => TypeKind::Struct,
             Some(TypeDesc::Array { .. }) => TypeKind::Array,
+            Some(TypeDesc::Enum { .. }) => TypeKind::Variant,
             Some(TypeDesc::Alias { target: Some(t) }) => self.kind_of(*t),
             _ => TypeKind::Raw,
         }
@@ -575,7 +581,13 @@ impl SourceRecorder<'_> {
                     },
                 }
             }
-            Some(TypeDesc::Struct { members, .. }) if depth < MAX_VALUE_DEPTH => {
+            Some(TypeDesc::Struct { name, members, .. }) if depth < MAX_VALUE_DEPTH => {
+                if let Some(value) = self.fat_pointer_value(&name, &members, bytes, memory, depth) {
+                    return value;
+                }
+                if let Some(value) = self.vector_value(ty, &name, &members, bytes, memory, depth) {
+                    return value;
+                }
                 let type_id = self.dwarf_type(ty, kind);
                 let field_values = members
                     .iter()
@@ -614,14 +626,270 @@ impl SourceRecorder<'_> {
                     type_id,
                 }
             }
-            _ => {
-                let type_id = self.dwarf_type(ty, TypeKind::Raw);
-                ValueRecord::Raw {
-                    r: bytes.iter().map(|b| format!("{b:02x}")).collect(),
-                    type_id,
+            Some(TypeDesc::Enum {
+                discriminant,
+                variants,
+                ..
+            }) if depth < MAX_VALUE_DEPTH => {
+                let selected = match discriminant {
+                    Some((offset, Some(t))) => {
+                        let size = self.debug.type_size(t).unwrap_or(0) as usize;
+                        let start = offset as usize;
+                        bytes
+                            .get(start..start + size)
+                            .map(le_u64)
+                            .and_then(|value| {
+                                variants
+                                    .iter()
+                                    .find(|v| v.discr_value == Some(value))
+                                    .or_else(|| variants.iter().find(|v| v.discr_value.is_none()))
+                            })
+                    }
+                    Some((_, None)) => None,
+                    None if variants.len() == 1 => variants.first(),
+                    None => None,
+                };
+                match selected {
+                    Some(variant) => {
+                        let type_id = self.dwarf_type(ty, TypeKind::Variant);
+                        let contents = variant
+                            .type_ref
+                            .and_then(|t| {
+                                let size = self.debug.type_size(t)? as usize;
+                                let start = variant.offset as usize;
+                                let payload = bytes.get(start..start + size)?;
+                                Some(self.decode_value(t, payload, memory, depth + 1))
+                            })
+                            .unwrap_or(NONE_VALUE);
+                        ValueRecord::Variant {
+                            discriminator: variant.name.clone(),
+                            contents: Box::new(contents),
+                            type_id,
+                        }
+                    }
+                    None => self.raw_value(ty, bytes),
                 }
             }
+            _ => self.raw_value(ty, bytes),
         }
+    }
+
+    /// The bytes of a value the recorder cannot structure, as hex.
+    fn raw_value(&mut self, ty: TypeRef, bytes: &[u8]) -> ValueRecord {
+        let type_id = self.dwarf_type(ty, TypeKind::Raw);
+        ValueRecord::Raw {
+            r: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+            type_id,
+        }
+    }
+
+    /// `&str` and `&[T]` as the text or the elements they point at.
+    ///
+    /// rustc describes both as a structure named after the reference type
+    /// with two members, `data_ptr` (a pointer to the first element) and
+    /// `length` (the element count). `None` when `name`/`members` are not
+    /// that shape, or the elements are not in readable memory, so the
+    /// caller shows the structure itself.
+    fn fat_pointer_value(
+        &mut self,
+        name: &str,
+        members: &[(String, u64, Option<TypeRef>)],
+        bytes: &[u8],
+        memory: &ShadowMemory,
+        depth: u32,
+    ) -> Option<ValueRecord> {
+        let [
+            (ptr_name, ptr_offset, Some(ptr_type)),
+            (len_name, len_offset, _),
+        ] = members
+        else {
+            return None;
+        };
+        if ptr_name != "data_ptr" || len_name != "length" {
+            return None;
+        }
+        let is_str = name == "&str" || name == "&mut str";
+        let is_slice = name.starts_with("&[") || name.starts_with("&mut [");
+        if !is_str && !is_slice {
+            return None;
+        }
+        let field = |offset: u64| bytes.get(offset as usize..offset as usize + 8).map(le_u64);
+        let address = field(*ptr_offset)?;
+        let length = field(*len_offset)?;
+        if is_str {
+            if length > MAX_STRING_BYTES {
+                return None;
+            }
+            let text = std::str::from_utf8(memory.read(address, length as usize)?)
+                .ok()?
+                .to_string();
+            let type_id = self.named_type(TypeKind::String, name);
+            return Some(ValueRecord::String { text, type_id });
+        }
+        let element = match self.debug.types.get(*ptr_type) {
+            Some(TypeDesc::Pointer {
+                target: Some(t), ..
+            }) => *t,
+            _ => return None,
+        };
+        self.sequence_value(name, element, address, length, true, memory, depth)
+    }
+
+    /// `Vec<T>` as the elements it holds, and `String` as its text.
+    ///
+    /// rustc describes `Vec<T>` as a structure with the template parameter
+    /// `T`, a `len` member and a `buf` member whose first pointer (inside
+    /// `RawVec`/`RawVecInner`/`Unique`/`NonNull`, a layout that changes
+    /// between Rust releases) is the heap buffer; `String` is a structure
+    /// with one member `vec`, a `Vec<u8>`. `None` for any other shape, or
+    /// when the buffer is not in readable memory, so the caller shows the
+    /// structure itself.
+    fn vector_value(
+        &mut self,
+        ty: TypeRef,
+        name: &str,
+        members: &[(String, u64, Option<TypeRef>)],
+        bytes: &[u8],
+        memory: &ShadowMemory,
+        depth: u32,
+    ) -> Option<ValueRecord> {
+        if name == "String" {
+            let [(vec_name, vec_offset, Some(vec_type))] = members else {
+                return None;
+            };
+            if vec_name != "vec" {
+                return None;
+            }
+            let (address, length, _) = self.vector_parts(*vec_type, *vec_offset, bytes)?;
+            if length > MAX_STRING_BYTES {
+                return None;
+            }
+            let data = if length == 0 {
+                &[][..]
+            } else {
+                memory.read(address, length as usize)?
+            };
+            let text = std::str::from_utf8(data).ok()?.to_string();
+            let type_id = self.named_type(TypeKind::String, name);
+            return Some(ValueRecord::String { text, type_id });
+        }
+        let (address, length, element) = self.vector_parts(ty, 0, bytes)?;
+        self.sequence_value(name, element, address, length, false, memory, depth)
+    }
+
+    /// The buffer address, length and element type of the `Vec` of type
+    /// `ty` stored at `offset` in `bytes`.
+    fn vector_parts(&self, ty: TypeRef, offset: u64, bytes: &[u8]) -> Option<(u64, u64, TypeRef)> {
+        let Some(TypeDesc::Struct {
+            name,
+            members,
+            type_params,
+            ..
+        }) = self.debug.types.get(ty)
+        else {
+            return None;
+        };
+        if !name.starts_with("Vec<") {
+            return None;
+        }
+        let element = type_params
+            .iter()
+            .find(|(param, _)| param == "T")
+            .and_then(|(_, t)| *t)?;
+        let len_offset = members.iter().find(|(m, _, _)| m == "len")?.1;
+        let buf = members.iter().find(|(m, _, _)| m == "buf")?;
+        let pointer_offset = buf.1 + self.first_pointer_offset(buf.2?, 0)?;
+        let field = |at: u64| {
+            let at = (offset + at) as usize;
+            bytes.get(at..at + 8).map(le_u64)
+        };
+        Some((field(pointer_offset)?, field(len_offset)?, element))
+    }
+
+    /// The offset of the first pointer member reached depth-first through
+    /// the structure `ty`, `None` when it holds none.
+    fn first_pointer_offset(&self, ty: TypeRef, depth: u32) -> Option<u64> {
+        if depth > MAX_VALUE_DEPTH {
+            return None;
+        }
+        match self.debug.types.get(ty)? {
+            TypeDesc::Pointer { .. } => Some(0),
+            TypeDesc::Alias { target: Some(t) } => self.first_pointer_offset(*t, depth + 1),
+            TypeDesc::Struct { members, .. } => members.iter().find_map(|(_, offset, t)| {
+                Some(offset + self.first_pointer_offset((*t)?, depth + 1)?)
+            }),
+            _ => None,
+        }
+    }
+
+    /// `length` elements of type `element` stored from `address`, as a
+    /// sequence named `name`; `None` when there are more than
+    /// `MAX_ARRAY_ELEMENTS` or they are not in readable memory.
+    #[allow(clippy::too_many_arguments)]
+    fn sequence_value(
+        &mut self,
+        name: &str,
+        element: TypeRef,
+        address: u64,
+        length: u64,
+        is_slice: bool,
+        memory: &ShadowMemory,
+        depth: u32,
+    ) -> Option<ValueRecord> {
+        if length > MAX_ARRAY_ELEMENTS {
+            return None;
+        }
+        let size = self.debug.type_size(element)? as usize;
+        let data = if length == 0 || size == 0 {
+            Vec::new()
+        } else {
+            memory.read(address, size * length as usize)?.to_vec()
+        };
+        let elements = (0..length as usize)
+            .map(|i| match data.get(i * size..(i + 1) * size) {
+                Some(e) => self.decode_value(element, e, memory, depth + 1),
+                None => NONE_VALUE,
+            })
+            .collect();
+        let kind = if is_slice {
+            TypeKind::Slice
+        } else {
+            TypeKind::Seq
+        };
+        let type_id = self.named_type(kind, name);
+        Some(ValueRecord::Sequence {
+            elements,
+            is_slice,
+            type_id,
+        })
+    }
+}
+
+/// The trace event for a logging syscall, `None` for any other syscall.
+///
+/// Text logs (`sol_log_` from `msg!`, `sol_log_64_`, `sol_log_pubkey`) are
+/// the program's output, `Write` events tagged `SolanaMsg`.  The binary log
+/// (`sol_log_data`, base64 fields) and the compute-unit report
+/// (`sol_log_compute_units_`, the units remaining when it ran) are not text
+/// the program wrote, so they are `TraceLogEvent`s with their own tags,
+/// `SolanaLogData` and `SolanaCompute`: a consumer can tell them apart from
+/// `msg!` output without parsing the content.
+fn log_event(entry: &SyscallLogEntry) -> Option<(EventLogKind, &'static str, String)> {
+    match entry.name.as_str() {
+        "sol_log_data" => Some((
+            EventLogKind::TraceLogEvent,
+            "SolanaLogData",
+            format!("data:{}", entry.payload),
+        )),
+        "sol_log_compute_units_" => Some((
+            EventLogKind::TraceLogEvent,
+            "SolanaCompute",
+            entry.payload.clone(),
+        )),
+        name if name.starts_with("sol_log") => {
+            Some((EventLogKind::Write, "SolanaMsg", entry.payload.clone()))
+        }
+        _ => None,
     }
 }
 

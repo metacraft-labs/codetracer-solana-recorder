@@ -75,6 +75,9 @@ pub enum TypeDesc {
         name: String,
         size: u64,
         members: Vec<(String, u64, Option<TypeRef>)>,
+        /// `DW_TAG_template_type_parameter`s: `T` of `Vec<T>` is how the
+        /// element type of a vector's buffer is known.
+        type_params: Vec<(String, Option<TypeRef>)>,
     },
     Array {
         name: String,
@@ -83,9 +86,33 @@ pub enum TypeDesc {
     },
     /// typedef / const / volatile: same representation as the target.
     Alias { target: Option<TypeRef> },
-    /// Anything else (enums, unions, Rust enums with variant parts...):
-    /// shown as its raw bytes.
+    /// A Rust enum: a structure whose `DW_TAG_variant_part` selects one
+    /// variant by the value of its discriminant member.
+    Enum {
+        name: String,
+        size: u64,
+        /// Byte offset and type of the discriminant. A single-variant enum
+        /// has none.
+        discriminant: Option<(u64, Option<TypeRef>)>,
+        variants: Vec<EnumVariant>,
+    },
+    /// Anything else (C enums, unions...): shown as its raw bytes.
     Opaque { name: String, size: Option<u64> },
+}
+
+/// One `DW_TAG_variant` of a Rust enum.
+#[derive(Debug, Clone)]
+pub struct EnumVariant {
+    /// The variant's name (`Init`, `Some`, ...).
+    pub name: String,
+    /// `DW_AT_discr_value`. `None` marks the default variant: the one in
+    /// effect when no other variant's value matches (the dataful variant of
+    /// a niche-encoded enum).
+    pub discr_value: Option<u64>,
+    /// Byte offset of the variant's payload within the enum.
+    pub offset: u64,
+    /// The payload's type: a structure holding the variant's fields.
+    pub type_ref: Option<TypeRef>,
 }
 
 /// Where a variable lives.
@@ -135,6 +162,10 @@ pub struct Function {
     encoding: gimli::Encoding,
     /// Frame size (bytes) of the function, see the module docs.
     pub stack_size: u64,
+    /// True when every line-table row of the body (outside inlined calls'
+    /// files) is on `decl_line`: a one-line function or closure such as
+    /// `|a| a.is_signer`, whose body is its header line.
+    pub single_line: bool,
 }
 
 impl Function {
@@ -267,8 +298,14 @@ impl SourceDebugInfo {
             .iter()
             .map(|f| info.infer_stack_size(f, text_bytes))
             .collect();
-        for (f, size) in info.functions.iter_mut().zip(sizes) {
+        let single_line: Vec<bool> = info
+            .functions
+            .iter()
+            .map(|f| info.is_single_line(f))
+            .collect();
+        for ((f, size), single_line) in info.functions.iter_mut().zip(sizes).zip(single_line) {
             f.stack_size = size;
+            f.single_line = single_line;
         }
         Ok(info)
     }
@@ -289,6 +326,23 @@ impl SourceDebugInfo {
         } else {
             None
         }
+    }
+
+    /// Whether every line-table row inside `function`'s body that is in
+    /// the function's own file is on its `decl_line` (and there is one).
+    fn is_single_line(&self, function: &Function) -> bool {
+        if function.decl_line == 0 {
+            return false;
+        }
+        let mut lines = self
+            .rows
+            .iter()
+            .filter(|r| function.contains(r.start))
+            .filter_map(|r| r.position.as_ref())
+            .filter(|p| p.line != 0 && Some(p.file) == function.decl_file)
+            .map(|p| p.line)
+            .peekable();
+        lines.peek().is_some() && lines.all(|line| line == function.decl_line)
     }
 
     /// The (out-of-line) function containing `addr`.
@@ -375,6 +429,7 @@ impl SourceDebugInfo {
                 Some(self.type_size_depth((*element)?, depth + 1)? * (*count)?)
             }
             TypeDesc::Alias { target } => self.type_size_depth((*target)?, depth + 1),
+            TypeDesc::Enum { size, .. } => Some(*size),
             TypeDesc::Opaque { size, .. } => *size,
         }
     }
@@ -386,6 +441,7 @@ impl SourceDebugInfo {
             | Some(TypeDesc::Pointer { name, .. })
             | Some(TypeDesc::Struct { name, .. })
             | Some(TypeDesc::Array { name, .. })
+            | Some(TypeDesc::Enum { name, .. })
             | Some(TypeDesc::Opaque { name, .. }) => name.clone(),
             Some(TypeDesc::Alias { target: Some(t) }) => self.type_name(*t),
             _ => "?".to_string(),
@@ -764,6 +820,7 @@ impl Builder<'_> {
                         frame_base,
                         encoding: ctx.unit.encoding(),
                         stack_size: 0,
+                        single_line: false,
                     });
                     return Ok(());
                 }
@@ -1020,39 +1077,114 @@ impl Builder<'_> {
             }
             gimli::DW_TAG_structure_type => {
                 let mut members = Vec::new();
-                let mut has_variants = false;
+                let mut type_params = Vec::new();
+                let mut variant_part = None;
                 let mut children = node.children();
                 while let Some(child) = children.next()? {
                     let e = child.entry().clone();
                     match e.tag() {
                         gimli::DW_TAG_member => {
-                            let offset = e
-                                .attr_value(gimli::DW_AT_data_member_location)?
-                                .and_then(|v| v.udata_value())
-                                .unwrap_or(0);
                             members.push((
                                 self.name(ctx, &e).unwrap_or_default(),
-                                offset,
+                                member_offset(&e)?,
                                 self.type_attr(ctx, &e),
                             ));
                         }
-                        gimli::DW_TAG_variant_part => has_variants = true,
+                        gimli::DW_TAG_template_type_parameter => {
+                            type_params.push((
+                                self.name(ctx, &e).unwrap_or_default(),
+                                self.type_attr(ctx, &e),
+                            ));
+                        }
+                        gimli::DW_TAG_variant_part => {
+                            variant_part = Some(self.variant_part(ctx, &e, child)?);
+                        }
+                        // rustc nests the payload structure of each enum
+                        // variant inside the enum's own DIE.
+                        tag if is_type_tag(tag) => {
+                            let offset = die_offset(ctx.unit, &e);
+                            let desc = self.type_desc(ctx, &e, child)?;
+                            self.types.push(desc);
+                            self.type_ids.insert(offset, self.types.len() - 1);
+                        }
                         _ => {}
                     }
                 }
-                if has_variants {
-                    TypeDesc::Opaque { name, size }
-                } else {
-                    TypeDesc::Struct {
+                match variant_part {
+                    Some((discriminant, variants)) => TypeDesc::Enum {
+                        name,
+                        size: size.unwrap_or(0),
+                        discriminant,
+                        variants,
+                    },
+                    None => TypeDesc::Struct {
                         name,
                         size: size.unwrap_or(0),
                         members,
-                    }
+                        type_params,
+                    },
                 }
             }
             _ => TypeDesc::Opaque { name, size },
         })
     }
+
+    /// The discriminant and the variants of a Rust enum's
+    /// `DW_TAG_variant_part`. `DW_AT_discr` names the member, a child of
+    /// the variant part, that holds the discriminant; each `DW_TAG_variant`
+    /// carries its `DW_AT_discr_value` and one member, the payload.
+    #[allow(clippy::type_complexity)]
+    fn variant_part(
+        &mut self,
+        ctx: &UnitCtx<'_>,
+        entry: &gimli::DebuggingInformationEntry<'_, '_, R>,
+        node: gimli::EntriesTreeNode<'_, '_, '_, R>,
+    ) -> gimli::Result<(Option<(u64, Option<TypeRef>)>, Vec<EnumVariant>)> {
+        let discr_die = match entry.attr_value(gimli::DW_AT_discr)? {
+            Some(AttributeValue::UnitRef(o)) => Some(unit_ref_offset(ctx.unit, o)),
+            _ => None,
+        };
+        let mut discriminant = None;
+        let mut variants = Vec::new();
+        let mut children = node.children();
+        while let Some(child) = children.next()? {
+            let e = child.entry().clone();
+            match e.tag() {
+                gimli::DW_TAG_member if Some(die_offset(ctx.unit, &e)) == discr_die => {
+                    discriminant = Some((member_offset(&e)?, self.type_attr(ctx, &e)));
+                }
+                gimli::DW_TAG_variant => {
+                    let discr_value = e.attr_value(gimli::DW_AT_discr_value)?.and_then(|v| {
+                        v.udata_value()
+                            .or_else(|| v.sdata_value().map(|s| s as u64))
+                    });
+                    let mut payload = child.children();
+                    while let Some(member) = payload.next()? {
+                        let m = member.entry().clone();
+                        if m.tag() == gimli::DW_TAG_member {
+                            variants.push(EnumVariant {
+                                name: self.name(ctx, &m).unwrap_or_default(),
+                                discr_value,
+                                offset: member_offset(&m)?,
+                                type_ref: self.type_attr(ctx, &m),
+                            });
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok((discriminant, variants))
+    }
+}
+
+/// `DW_AT_data_member_location` of a member given as a constant offset.
+fn member_offset(entry: &gimli::DebuggingInformationEntry<'_, '_, R>) -> gimli::Result<u64> {
+    Ok(entry
+        .attr_value(gimli::DW_AT_data_member_location)?
+        .and_then(|v| v.udata_value())
+        .unwrap_or(0))
 }
 
 struct UnitCtx<'a> {
@@ -1104,9 +1236,28 @@ impl TypeDesc {
         match self {
             TypeDesc::Pointer { target, .. } | TypeDesc::Alias { target } => fix(target),
             TypeDesc::Array { element, .. } => fix(element),
-            TypeDesc::Struct { members, .. } => {
+            TypeDesc::Struct {
+                members,
+                type_params,
+                ..
+            } => {
                 for (_, _, t) in members {
                     fix(t);
+                }
+                for (_, t) in type_params {
+                    fix(t);
+                }
+            }
+            TypeDesc::Enum {
+                discriminant,
+                variants,
+                ..
+            } => {
+                if let Some((_, t)) = discriminant {
+                    fix(t);
+                }
+                for v in variants {
+                    fix(&mut v.type_ref);
                 }
             }
             TypeDesc::Base { .. } | TypeDesc::Opaque { .. } => {}

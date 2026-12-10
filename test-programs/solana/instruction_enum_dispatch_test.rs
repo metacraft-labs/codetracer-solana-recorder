@@ -65,3 +65,38 @@ pub fn process_instruction(instruction_data: &[u8]) -> i64 {
     let _ = init;
     result
 }
+
+/// Decodes the instruction `instruction_data` encodes: the first byte
+/// selects the variant and the next eight bytes (little-endian) carry its
+/// payload.  Kept below `process_instruction` so the lines the
+/// source-pattern tests pin do not move.
+pub fn decode_instruction(instruction_data: &[u8]) -> MyInstruction {
+    let mut payload = [0u8; 8];
+    payload.copy_from_slice(&instruction_data[1..9]);
+    match instruction_data[0] {
+        0 => MyInstruction::Init { lamports: u64::from_le_bytes(payload) },
+        1 => MyInstruction::Update { delta: i64::from_le_bytes(payload) },
+        _ => MyInstruction::Close,
+    }
+}
+
+/// The dispatch a native program's entrypoint performs: decode the
+/// instruction, then run the handler of its variant.
+pub fn dispatch(instruction_data: &[u8]) -> i64 {
+    let instruction = decode_instruction(instruction_data);
+    let result = match instruction {
+        MyInstruction::Init { lamports } => handle_init(lamports),
+        MyInstruction::Update { delta } => handle_update(delta),
+        MyInstruction::Close => handle_close(),
+    };
+    result
+}
+
+/// One instruction of each variant, dispatched in turn, so one run of a
+/// compiled program exercises every arm.
+pub fn dispatch_each_variant() -> i64 {
+    let init = dispatch(&[0, 244, 1, 0, 0, 0, 0, 0, 0]);
+    let update = dispatch(&[1, 7, 0, 0, 0, 0, 0, 0, 0]);
+    let close = dispatch(&[2, 0, 0, 0, 0, 0, 0, 0, 0]);
+    init + update + close
+}

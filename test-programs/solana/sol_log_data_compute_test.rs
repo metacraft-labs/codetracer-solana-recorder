@@ -2,7 +2,7 @@
 //! syscalls every Solana program reaches for when it needs structured
 //! event emission or BPF VM compute metering:
 //!
-//!   * `sol_log_data(&[b"event", &payload])` — Solana's binary log
+//!   * `sol_log_data(&[b"event", &payload_bytes])` — Solana's binary log
 //!     syscall, distinct from `msg!`.  The runtime tags the trace with
 //!     a separate event kind so off-chain indexers can demux structured
 //!     events from human-readable `msg!` output.
@@ -26,27 +26,27 @@
 /// Stand-in for `solana_msg::msg!`.
 macro_rules! msg {
     ($($arg:tt)*) => {{
-        let _ = format!($($arg)*);
+        sol_log(&format!($($arg)*));
     }};
 }
 
-/// Stand-in for `solana_program::log::sol_log_data`.  The real
-/// function takes `&[&[u8]]`; the macro form here just discards the
-/// args at compile time so the file builds without the SDK.
+/// Stand-in for `solana_program::log::sol_log_data`: passes the
+/// `&[&[u8]]` fields to the `sol_log_data` syscall (`log_data` below)
+/// when compiled for the SBF VM, so the file builds without the SDK.
 macro_rules! sol_log_data {
     ($args:expr) => {{
-        let _ = $args;
+        log_data($args);
     }};
 }
 
 /// Stand-in for `solana_program::log::sol_log_compute_units`.  Real
 /// Solana takes no args and reads the BPF VM's remaining-units
-/// counter; here the fixture passes the canonical value via a single
-/// integer literal so the recorder's source-pattern matcher can
-/// surface a metadata event with the parsed integer.
+/// counter (`log_compute_units` below); the integer literal is only
+/// for the recorder's source-pattern matcher, which cannot observe the
+/// VM counter when it records synthetic register snapshots.
 macro_rules! sol_log_compute_units {
     ($remaining:literal) => {{
-        let _ = $remaining;
+        let _ = $remaining; log_compute_units();
     }};
 }
 
@@ -57,7 +57,48 @@ macro_rules! sol_log_compute_units {
 pub fn process_instruction() -> u64 {
     let payload: u64 = 42;
     msg!("about to log binary event");
-    sol_log_data!(&[b"event", &payload]);
+    sol_log_data!(&[b"event".as_slice(), &payload.to_le_bytes()]);
     sol_log_compute_units!(199500);
     payload
+}
+
+/// `msg!`'s output channel: the `sol_log_` syscall when compiled for the
+/// SBF VM (what `solana_program::log::sol_log` calls), nothing elsewhere.
+fn sol_log(message: &str) {
+    #[cfg(target_os = "solana")]
+    {
+        extern "C" {
+            fn sol_log_(message: *const u8, len: u64);
+        }
+        unsafe { sol_log_(message.as_ptr(), message.len() as u64) };
+    }
+    #[cfg(not(target_os = "solana"))]
+    let _ = message;
+}
+
+/// `sol_log_data!`'s output channel: the `sol_log_data` syscall when
+/// compiled for the SBF VM (what `solana_program::log::sol_log_data`
+/// calls), nothing elsewhere.
+fn log_data(fields: &[&[u8]]) {
+    #[cfg(target_os = "solana")]
+    {
+        extern "C" {
+            fn sol_log_data(fields: *const u8, len: u64);
+        }
+        unsafe { sol_log_data(fields.as_ptr() as *const u8, fields.len() as u64) };
+    }
+    #[cfg(not(target_os = "solana"))]
+    let _ = fields;
+}
+
+/// `sol_log_compute_units!`'s output channel: the `sol_log_compute_units_`
+/// syscall when compiled for the SBF VM, nothing elsewhere.
+fn log_compute_units() {
+    #[cfg(target_os = "solana")]
+    {
+        extern "C" {
+            fn sol_log_compute_units_();
+        }
+        unsafe { sol_log_compute_units_() };
+    }
 }

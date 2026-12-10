@@ -1,0 +1,783 @@
+//! Solana construct coverage on real, compiled programs.
+//!
+//! Each test compiles one fixture program from `test-programs/solana/` with
+//! `cargo-build-sbf` (`opt-level = 0`, debug info kept, unstripped), records
+//! the ELF with the recorder binary (`record <elf> --out-dir <dir>`), and
+//! decodes the `.ct` container with `ct-print --full --strip-paths`.  The
+//! fixture is compiled as a module of a scratch `cdylib` whose `entrypoint`
+//! calls the fixture's entry function with fixed arguments, so the trace
+//! shows the fixture's own source lines, functions and DWARF-described
+//! locals.
+//!
+//! Every assertion is about the SOURCE program: which lines ran, which
+//! functions were entered, what the program logged, and which named locals
+//! held which values.  Nothing is mocked: the compiler, the SBF VM, the
+//! DWARF reader, the trace writer and ct-print are the real ones.  The
+//! locals come from DWARF, never from the source text.
+//!
+//! Prerequisites: `cargo-build-sbf` on `PATH`, and `ct-print` built in the
+//! sibling `codetracer-trace-format-nim` checkout.  When either is missing
+//! the tests FAIL naming it; they never pass without having recorded
+//! anything.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+
+use serde_json::Value;
+
+const CRATE_NAME: &str = "ct_solana_construct";
+
+fn find_on_path(tool: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(tool))
+        .find(|candidate| candidate.is_file())
+}
+
+fn ct_print() -> PathBuf {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("codetracer-trace-format-nim")
+        .join(format!("ct-print{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        p.is_file(),
+        "missing prerequisite: ct-print is not built at {}. Build it in the sibling \
+         codetracer-trace-format-nim checkout.",
+        p.display()
+    );
+    p
+}
+
+fn fixture_path(fixture: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test-programs")
+        .join("solana")
+        .join(fixture)
+        .canonicalize()
+        .expect("the committed fixture program must exist")
+}
+
+/// `cargo-build-sbf` prepares a shared SDK directory on first use and races
+/// with itself when two builds start at once; the cache also lets two tests
+/// share one recording of the same program.
+static RECORDINGS: Mutex<BTreeMap<String, Value>> = Mutex::new(BTreeMap::new());
+
+/// Compile `fixture` with `entrypoint` calling `entry` (an expression over
+/// the module `fixture`), record it, and return ct-print's `--full` document.
+fn record_fixture(fixture: &str, entry: &str) -> Value {
+    let mut recordings = RECORDINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let key = format!("{fixture}\0{entry}");
+    if let Some(doc) = recordings.get(&key) {
+        return doc.clone();
+    }
+    let cargo_build_sbf = find_on_path("cargo-build-sbf").unwrap_or_else(|| {
+        panic!(
+            "missing prerequisite: `cargo-build-sbf` is not on PATH. These tests compile real \
+             Solana programs; run them inside the repo's dev shell (`nix develop`), which \
+             provides it."
+        )
+    });
+    let ct_print = ct_print();
+
+    let scratch = tempfile::tempdir().expect("create scratch dir");
+    let crate_dir = scratch.path().join("sbf_program");
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{CRATE_NAME}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [lib]\ncrate-type = [\"cdylib\"]\npath = \"src/lib.rs\"\n\n[dependencies]\n\n\
+             [profile.release]\nopt-level = 0\ndebug = true\nstrip = \"none\"\nlto = \"off\"\n\
+             overflow-checks = true\n\n[workspace]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        crate_dir.join("src").join("lib.rs"),
+        format!(
+            "#![allow(dead_code, unused)]\n#[path = {:?}]\nmod fixture;\n\n\
+             #[no_mangle]\npub extern \"C\" fn entrypoint(_input: *mut u8) -> u64 {{\n    \
+             core::hint::black_box({entry});\n    0\n}}\n",
+            fixture_path(fixture).to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let target_dir = crate_dir.join("target");
+    let build = Command::new(&cargo_build_sbf)
+        .arg("--manifest-path")
+        .arg(crate_dir.join("Cargo.toml"))
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env_remove("RUSTFLAGS")
+        .output()
+        .expect("run cargo-build-sbf");
+    assert!(
+        build.status.success(),
+        "cargo-build-sbf failed for {fixture}:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let elf = target_dir
+        .join("sbpf-solana-solana")
+        .join("release")
+        .join(format!("{CRATE_NAME}.so"));
+    assert!(elf.is_file(), "no unstripped ELF at {}", elf.display());
+
+    let out_dir = scratch.path().join("trace");
+    let record = Command::new(env!("CARGO_BIN_EXE_codetracer-solana-recorder"))
+        .arg("record")
+        .arg(&elf)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .output()
+        .expect("run the recorder");
+    assert!(
+        record.status.success(),
+        "recorder failed for {fixture}:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&record.stdout),
+        String::from_utf8_lossy(&record.stderr)
+    );
+    let ct = std::fs::read_dir(&out_dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", out_dir.display()))
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "ct"))
+        .unwrap_or_else(|| panic!("no .ct container in {}", out_dir.display()));
+    let output = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct)
+        .output()
+        .expect("run ct-print --full");
+    assert!(
+        output.status.success(),
+        "ct-print --full failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: Value =
+        serde_json::from_slice(&output.stdout).expect("ct-print --full must emit valid JSON");
+    recordings.insert(key, doc.clone());
+    doc
+}
+
+// ===========================================================================
+// Reading the document
+// ===========================================================================
+
+fn events(doc: &Value) -> &Vec<Value> {
+    doc["events"].as_array().expect("events array")
+}
+
+fn basename(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+}
+
+/// `(line, vars)` of every step in `fixture`'s source file, in order.
+fn fixture_steps<'a>(doc: &'a Value, fixture: &str) -> Vec<(u64, &'a Vec<Value>)> {
+    static EMPTY: Vec<Value> = Vec::new();
+    events(doc)
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .filter(|e| e["path"].as_str().is_some_and(|p| basename(p) == fixture))
+        .map(|e| {
+            (
+                e["line"].as_u64().expect("step line"),
+                e["vars"].as_array().unwrap_or(&EMPTY),
+            )
+        })
+        .collect()
+}
+
+/// Every value `name` was recorded with, in step order.
+fn values_of<'a>(doc: &'a Value, fixture: &str, name: &str) -> Vec<&'a Value> {
+    fixture_steps(doc, fixture)
+        .into_iter()
+        .flat_map(|(_, vars)| vars.iter())
+        .filter(|v| v["varname"] == name)
+        .map(|v| &v["value"])
+        .collect()
+}
+
+/// The last value `name` was recorded with.
+fn last_value<'a>(doc: &'a Value, fixture: &str, name: &str) -> &'a Value {
+    values_of(doc, fixture, name)
+        .last()
+        .copied()
+        .unwrap_or_else(|| panic!("no recorded value for `{name}` in {fixture}"))
+}
+
+fn call_sequence(doc: &Value) -> Vec<String> {
+    events(doc)
+        .iter()
+        .filter(|e| e["kind"] == "call_entry")
+        .map(|e| e["function"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+/// `(io_kind, metadata, text)` of every io event, in order.
+fn io_events(doc: &Value) -> Vec<(String, String, String)> {
+    events(doc)
+        .iter()
+        .filter(|e| e["kind"] == "io" || e["kind"] == "io_event")
+        .map(|e| {
+            let s = |k: &str| e[k].as_str().unwrap_or("").to_string();
+            let text = e["text"]
+                .as_str()
+                .or_else(|| e["content"].as_str())
+                .unwrap_or("")
+                .to_string();
+            (s("io_kind"), s("metadata"), text)
+        })
+        .collect()
+}
+
+fn type_name(doc: &Value, value: &Value) -> String {
+    let id = value["type_id"].as_u64().expect("value type_id") as usize;
+    doc["types"][id].as_str().unwrap_or("").to_string()
+}
+
+/// `value` with every reference followed.
+fn deref(value: &Value) -> &Value {
+    let mut v = value;
+    while v["kind"] == "Reference" {
+        v = &v["dereferenced"];
+    }
+    v
+}
+
+fn int(value: &Value) -> i64 {
+    let v = deref(value);
+    assert_eq!(v["kind"], "Int", "expected an Int, got {v}");
+    v["i"].as_i64().expect("Int value")
+}
+
+/// The integer elements of a `Sequence`, checking whether it is a slice.
+fn ints(value: &Value, is_slice: bool) -> Vec<i64> {
+    let v = deref(value);
+    assert_eq!(v["kind"], "Sequence", "expected a Sequence, got {v}");
+    assert_eq!(v["is_slice"], is_slice, "is_slice of {v}");
+    v["elements"]
+        .as_array()
+        .expect("elements")
+        .iter()
+        .map(int)
+        .collect()
+}
+
+/// `values` with consecutive repeats removed (a local is recorded at every
+/// step while it is in scope).
+fn changes(values: Vec<&Value>) -> Vec<&Value> {
+    let mut out: Vec<&Value> = Vec::new();
+    for v in values {
+        if out.last() != Some(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+// ===========================================================================
+// msg! with format arguments
+// ===========================================================================
+
+const MSG_FIXTURE: &str = "msg_format_args_test.rs";
+
+/// `msg!("balance: {}", balance)` logs the formatted text: the io_event
+/// carries the runtime values substituted into the format string, and the
+/// arguments are DWARF locals with those values.
+#[test]
+fn test_msg_format_args_interpolated() {
+    let doc = record_fixture(MSG_FIXTURE, "fixture::process_instruction()");
+    let expected = ["balance: 100", "from 100 to 150", "doubled = 300"];
+    let logged: Vec<(String, String, String)> = expected
+        .iter()
+        .map(|t| ("Write".into(), "SolanaMsg".into(), t.to_string()))
+        .collect();
+    assert_eq!(io_events(&doc), logged, "the program's msg! output");
+
+    assert_eq!(int(last_value(&doc, MSG_FIXTURE, "balance")), 100);
+    assert_eq!(int(last_value(&doc, MSG_FIXTURE, "delta")), 50);
+    assert_eq!(int(last_value(&doc, MSG_FIXTURE, "new_balance")), 150);
+    assert_eq!(int(last_value(&doc, MSG_FIXTURE, "doubled")), 300);
+
+    // The formatted message reaches `sol_log` as a `&str` local holding
+    // the same text.
+    let messages: Vec<String> = changes(values_of(&doc, MSG_FIXTURE, "message"))
+        .into_iter()
+        .map(|v| {
+            assert_eq!(v["kind"], "String", "`message: &str` as a String, got {v}");
+            v["text"].as_str().unwrap_or("").to_string()
+        })
+        .collect();
+    assert_eq!(messages, expected, "`message` in sol_log");
+}
+
+// ===========================================================================
+// sol_log_data / sol_log_compute_units
+// ===========================================================================
+
+const LOG_FIXTURE: &str = "sol_log_data_compute_test.rs";
+
+/// `sol_log_data(&[b"event", &42u64.to_le_bytes()])` is a `TraceLogEvent`
+/// tagged `SolanaLogData` carrying each field base64-encoded, as the
+/// runtime's `Program data:` log line does, while `msg!` stays a `Write`
+/// tagged `SolanaMsg`.  The fields are also the `fields: &[&[u8]]` local
+/// of the logging function, a sequence of byte sequences.
+#[test]
+fn test_sol_log_data_distinct_from_msg() {
+    let doc = record_fixture(LOG_FIXTURE, "fixture::process_instruction()");
+    let io = io_events(&doc);
+    let msg = (
+        "Write".to_string(),
+        "SolanaMsg".to_string(),
+        "about to log binary event".to_string(),
+    );
+    // base64("event") and base64(42u64 little-endian).
+    let data = (
+        "TraceLogEvent".to_string(),
+        "SolanaLogData".to_string(),
+        "data:ZXZlbnQ= KgAAAAAAAAA=".to_string(),
+    );
+    assert_eq!(io.first(), Some(&msg), "msg! first, as a Write: {io:?}");
+    assert_eq!(
+        io.get(1),
+        Some(&data),
+        "sol_log_data second, as its own event: {io:?}"
+    );
+    assert_eq!(
+        io.iter().filter(|e| e.1 == "SolanaMsg").count(),
+        1,
+        "only msg! is SolanaMsg output: {io:?}"
+    );
+
+    let fields = deref(last_value(&doc, LOG_FIXTURE, "fields"));
+    assert_eq!(
+        fields["kind"], "Sequence",
+        "`fields: &[&[u8]]`, got {fields}"
+    );
+    let fields: Vec<Vec<i64>> = fields["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| ints(f, true))
+        .collect();
+    assert_eq!(
+        fields,
+        vec![b"event".iter().map(|b| *b as i64).collect(), {
+            let mut v = vec![42];
+            v.extend([0; 7]);
+            v
+        }],
+        "the logged fields"
+    );
+}
+
+/// `sol_log_compute_units()` is a `TraceLogEvent` tagged `SolanaCompute`
+/// whose text is `compute_units_remaining=<n>`, `n` the units the VM had
+/// left when the syscall ran.
+#[test]
+fn test_sol_log_compute_units_metadata() {
+    let doc = record_fixture(LOG_FIXTURE, "fixture::process_instruction()");
+    let io = io_events(&doc);
+    let compute: Vec<&(String, String, String)> =
+        io.iter().filter(|e| e.1 == "SolanaCompute").collect();
+    assert_eq!(compute.len(), 1, "one compute-units report: {io:?}");
+    let (kind, _, text) = compute[0];
+    assert_eq!(
+        kind, "TraceLogEvent",
+        "a metadata event, not program output"
+    );
+    let remaining: u64 = text
+        .strip_prefix("compute_units_remaining=")
+        .unwrap_or_else(|| panic!("`compute_units_remaining=<n>`, got {text:?}"))
+        .parse()
+        .unwrap_or_else(|e| panic!("remaining units must be an integer in {text:?}: {e}"));
+    // The VM's budget is 1.4M units at most; the program has spent some.
+    assert!(
+        remaining > 0 && remaining < 1_400_000,
+        "remaining = {remaining}"
+    );
+    assert_eq!(
+        io.last().map(|e| e.1.as_str()),
+        Some("SolanaCompute"),
+        "logged last: {io:?}"
+    );
+}
+
+// ===========================================================================
+// Iterator adaptors with closures
+// ===========================================================================
+
+const CLOSURES_FIXTURE: &str = "iterator_closures_test.rs";
+
+/// The `filter(|a| a.is_signer)` and `map(|a| a.lamports())` closures are
+/// one-line functions.  Each call of each closure is a frame with a step
+/// at the closure's line, where its argument `a` is a readable local.
+#[test]
+fn test_iterator_closures_step_events_inside_lambda() {
+    let doc = record_fixture(
+        CLOSURES_FIXTURE,
+        "fixture::process_instruction(&[\
+         fixture::AccountInfo { is_signer: true, lamports_value: 10 }, \
+         fixture::AccountInfo { is_signer: false, lamports_value: 20 }, \
+         fixture::AccountInfo { is_signer: true, lamports_value: 30 }])",
+    );
+    // For each closure frame: the lines of its own steps and its `a`.
+    let mut stack: Vec<(String, Vec<u64>, Option<Value>)> = Vec::new();
+    let mut closure_calls: Vec<(Vec<u64>, Option<Value>)> = Vec::new();
+    for e in events(&doc) {
+        match e["kind"].as_str() {
+            Some("call_entry") => stack.push((
+                e["function"].as_str().unwrap_or("").to_string(),
+                vec![],
+                None,
+            )),
+            Some("call_exit") => {
+                if let Some((name, lines, a)) = stack.pop()
+                    && name.starts_with("{closure")
+                {
+                    closure_calls.push((lines, a));
+                }
+            }
+            Some("step")
+                if e["path"]
+                    .as_str()
+                    .is_some_and(|p| basename(p) == CLOSURES_FIXTURE) =>
+            {
+                if let Some((_, lines, a)) = stack.last_mut() {
+                    lines.push(e["line"].as_u64().unwrap());
+                    if let Some(v) = e["vars"].as_array().and_then(|vars| {
+                        vars.iter()
+                            .find(|v| v["varname"] == "a")
+                            .map(|v| v["value"].clone())
+                    }) {
+                        *a = Some(v);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let on_line = |line: u64| -> Vec<Value> {
+        closure_calls
+            .iter()
+            .filter(|(lines, _)| lines.contains(&line))
+            .map(|(lines, a)| {
+                assert!(lines.iter().all(|l| *l == line), "closure steps {lines:?}");
+                let a = a
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("no `a` in the closure at {line}"));
+                deref(a).clone()
+            })
+            .collect()
+    };
+    let field = |account: &Value, index: usize| account["field_values"][index].clone();
+
+    let filtered = on_line(43);
+    assert_eq!(filtered.len(), 3, "one filter-closure frame per account");
+    let signers: Vec<bool> = filtered
+        .iter()
+        .map(|a| field(a, 0)["b"].as_bool().unwrap())
+        .collect();
+    assert_eq!(
+        signers,
+        [true, false, true],
+        "`a.is_signer` in each filter call"
+    );
+
+    let mapped = on_line(50);
+    assert_eq!(mapped.len(), 3, "one map-closure frame per account");
+    let lamports: Vec<i64> = mapped.iter().map(|a| int(&field(a, 1))).collect();
+    assert_eq!(
+        lamports,
+        [10, 20, 30],
+        "`a.lamports_value` in each map call"
+    );
+
+    assert_eq!(int(last_value(&doc, CLOSURES_FIXTURE, "signer_count")), 2);
+    assert_eq!(
+        int(last_value(&doc, CLOSURES_FIXTURE, "total_lamports")),
+        60
+    );
+}
+
+// ===========================================================================
+// Instruction-enum dispatch
+// ===========================================================================
+
+const ENUM_FIXTURE: &str = "instruction_enum_dispatch_test.rs";
+
+/// Decoding `[0, 500 LE]`, `[1, 7 LE]` and `[2, ..]` yields the
+/// `MyInstruction` local as a `Variant` of each arm, `Init { lamports: 500
+/// }`, `Update { delta: 7 }` and `Close`, and the dispatch enters the
+/// matching handler.
+#[test]
+fn test_instruction_enum_dispatch_variant_kinds_present() {
+    let doc = record_fixture(ENUM_FIXTURE, "fixture::dispatch_each_variant()");
+    let instructions = changes(values_of(&doc, ENUM_FIXTURE, "instruction"));
+    let variants: Vec<(&str, &Value)> = instructions
+        .iter()
+        .map(|v| {
+            assert_eq!(
+                v["kind"], "Variant",
+                "`instruction: MyInstruction`, got {v}"
+            );
+            assert_eq!(type_name(&doc, v), "MyInstruction");
+            (v["discriminator"].as_str().unwrap(), &v["contents"])
+        })
+        .collect();
+    let names: Vec<&str> = variants.iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, ["Init", "Update", "Close"], "{instructions:?}");
+    assert_eq!(variants[0].1["kind"], "Struct");
+    assert_eq!(
+        int(&variants[0].1["field_values"][0]),
+        500,
+        "Init {{ lamports }}"
+    );
+    assert_eq!(
+        int(&variants[1].1["field_values"][0]),
+        7,
+        "Update {{ delta }}"
+    );
+    assert_eq!(
+        variants[2].1["field_values"],
+        serde_json::json!([]),
+        "Close has no fields"
+    );
+
+    let handlers: Vec<String> = call_sequence(&doc)
+        .into_iter()
+        .filter(|f| f.starts_with("handle_"))
+        .collect();
+    assert_eq!(handlers, ["handle_init", "handle_update", "handle_close"]);
+    let results: Vec<i64> = changes(values_of(&doc, ENUM_FIXTURE, "result"))
+        .into_iter()
+        .map(int)
+        .collect();
+    assert_eq!(results, [501, 107, 0], "each handler's result");
+}
+
+// ===========================================================================
+// PDA derivation
+// ===========================================================================
+
+const PDA_FIXTURE: &str = "pda_derivation_test.rs";
+
+/// `find_program_address(&[b"vault", user.as_ref()], program_id)` is a
+/// call/return pair whose `seeds` parameter is a slice of byte slices;
+/// the bump byte is an `Int`.
+#[test]
+fn test_pda_derivation_test_seeds_and_bump_recorded() {
+    let doc = record_fixture(
+        PDA_FIXTURE,
+        "fixture::derive_vault_pda(&fixture::Pubkey::new_from_array([1u8; 32]), \
+         &fixture::Pubkey::new_from_array([2u8; 32]))",
+    );
+    let calls: Vec<(String, String)> = events(&doc)
+        .iter()
+        .filter(|e| e["kind"] == "call_entry" || e["kind"] == "call_exit")
+        .map(|e| {
+            (
+                e["kind"].as_str().unwrap().to_string(),
+                e["function"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .filter(|(_, f)| f.ends_with("_program_address"))
+        .collect();
+    let pair = |f: &str| {
+        [
+            ("call_entry".to_string(), f.to_string()),
+            ("call_exit".to_string(), f.to_string()),
+        ]
+    };
+    let expected: Vec<(String, String)> = pair("find_program_address")
+        .into_iter()
+        .chain(pair("create_program_address"))
+        .collect();
+    assert_eq!(calls, expected, "call/return pairs");
+
+    let vault: Vec<i64> = b"vault".iter().map(|b| *b as i64).collect();
+    let user = vec![1i64; 32];
+    // The parameter `seeds: &[&[u8]]` (the local array `seeds: [i64; 3]`
+    // of derive_vault_pda shares the name).
+    let seed_lists: Vec<Vec<Vec<i64>>> = changes(values_of(&doc, PDA_FIXTURE, "seeds"))
+        .into_iter()
+        .filter(|v| v["is_slice"] == true)
+        .map(|v| {
+            v["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| ints(s, true))
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        seed_lists,
+        [
+            vec![vault.clone(), user.clone()],
+            vec![vault.clone(), user.clone(), vec![253]]
+        ],
+        "the seeds of find_program_address, then create_program_address"
+    );
+    let local_seeds = values_of(&doc, PDA_FIXTURE, "seeds")
+        .into_iter()
+        .find(|v| v["is_slice"] == false)
+        .expect("the `seeds: [i64; 3]` local");
+    assert_eq!(ints(local_seeds, false), [1, 2, 3]);
+
+    let bump = last_value(&doc, PDA_FIXTURE, "bump");
+    assert_eq!(bump["kind"], "Int");
+    assert_eq!(int(bump), 253);
+    assert_eq!(
+        ints(last_value(&doc, PDA_FIXTURE, "bump_seed"), false),
+        [253]
+    );
+    let verify = deref(last_value(&doc, PDA_FIXTURE, "verify_seeds"));
+    let verify: Vec<Vec<i64>> = verify["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| ints(s, true))
+        .collect();
+    assert_eq!(
+        verify,
+        [vault, user, vec![253]],
+        "`verify_seeds: [&[u8]; 3]`"
+    );
+}
+
+// ===========================================================================
+// Sysvar structs
+// ===========================================================================
+
+const SYSVAR_FIXTURE: &str = "sysvar_clock_rent_test.rs";
+
+/// The `Clock` and `Rent` locals are `Struct`s of their declared type with
+/// their canonical fields' values, in declaration order.
+#[test]
+fn test_sysvar_clock_rent_test_struct_decoding() {
+    let doc = record_fixture(SYSVAR_FIXTURE, "fixture::process_instruction()");
+    // Field values in declaration order: `Clock { unix_timestamp, slot,
+    // epoch }` and `Rent { lamports_per_byte_year, exemption_threshold }`.
+    for (local, ty, values) in [
+        ("clock", "Clock", &[1_700_000_000i64, 200_000_000, 500][..]),
+        ("rent", "Rent", &[3480, 2][..]),
+    ] {
+        let v = last_value(&doc, SYSVAR_FIXTURE, local);
+        assert_eq!(v["kind"], "Struct", "`{local}`, got {v}");
+        assert_eq!(type_name(&doc, v), ty);
+        let got: Vec<i64> = v["field_values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(int)
+            .collect();
+        assert_eq!(got, values, "field values of `{local}`");
+    }
+    assert_eq!(
+        int(last_value(&doc, SYSVAR_FIXTURE, "unix_timestamp")),
+        1_700_000_000
+    );
+    assert_eq!(
+        int(last_value(&doc, SYSVAR_FIXTURE, "lamports_per_byte_year")),
+        3480
+    );
+}
+
+// ===========================================================================
+// Nested structs with non-integer fields
+// ===========================================================================
+
+const NESTED_FIXTURE: &str = "nested_struct_test.rs";
+
+/// `Outer { inner: Inner { count: 7, label: "hi" }, items: vec![1, 2, 3],
+/// owner: Pubkey::default() }`: the nested struct is a `Struct`, the
+/// `&str` a `String`, the `Vec` a `Sequence` and the `Pubkey` a `Struct`
+/// over its 32-byte array.
+#[test]
+fn test_nested_struct_test_full_field_decoding() {
+    let doc = record_fixture(NESTED_FIXTURE, "fixture::process_instruction()");
+    let outer = last_value(&doc, NESTED_FIXTURE, "outer");
+    assert_eq!(outer["kind"], "Struct", "`outer`, got {outer}");
+    assert_eq!(type_name(&doc, outer), "Outer");
+    let [inner, items, owner] = [0, 1, 2].map(|i| &outer["field_values"][i]);
+
+    assert_eq!(inner["kind"], "Struct");
+    assert_eq!(type_name(&doc, inner), "Inner");
+    assert_eq!(int(&inner["field_values"][0]), 7);
+    let label = &inner["field_values"][1];
+    assert_eq!(label["kind"], "String", "`label: &str`, got {label}");
+    assert_eq!(label["text"], "hi");
+
+    assert_eq!(ints(items, false), [1, 2, 3], "`items: Vec<u64>`");
+
+    assert_eq!(owner["kind"], "Struct");
+    assert_eq!(type_name(&doc, owner), "Pubkey");
+    assert_eq!(
+        ints(&owner["field_values"][0], false),
+        vec![0; 32],
+        "Pubkey::default()"
+    );
+}
+
+// ===========================================================================
+// Borrowed account data and instruction-data slices
+// ===========================================================================
+
+const BORROW_FIXTURE: &str = "memory_borrow_test.rs";
+
+/// `try_borrow_data().unwrap()` and `&instruction_data[..32]` /
+/// `[32..]` are `Sequence` slices of the bytes they borrow, the account's
+/// `Vec<u8>` is a `Sequence`, and `from_le_bytes_u64` is a call/return
+/// pair whose result is the decoded count.
+#[test]
+fn test_memory_borrow_slice_decoding() {
+    let doc = record_fixture(
+        BORROW_FIXTURE,
+        "fixture::process_instruction(\
+         &fixture::AccountInfo { data: vec![8, 0, 0, 0, 0, 0, 0, 0, 99] }, &[5u8; 40])",
+    );
+    let account_data = [8, 0, 0, 0, 0, 0, 0, 0, 99];
+    assert_eq!(
+        ints(last_value(&doc, BORROW_FIXTURE, "data"), true),
+        account_data
+    );
+    assert_eq!(
+        ints(last_value(&doc, BORROW_FIXTURE, "instruction_data"), true),
+        vec![5; 40]
+    );
+    assert_eq!(
+        ints(last_value(&doc, BORROW_FIXTURE, "prefix"), true),
+        vec![5; 32]
+    );
+    assert_eq!(
+        ints(last_value(&doc, BORROW_FIXTURE, "rest"), true),
+        vec![5; 8]
+    );
+
+    let account = deref(last_value(&doc, BORROW_FIXTURE, "account"));
+    assert_eq!(type_name(&doc, account), "AccountInfo");
+    assert_eq!(
+        ints(&account["field_values"][0], false),
+        account_data,
+        "`data: Vec<u8>`"
+    );
+
+    let calls: Vec<String> = events(&doc)
+        .iter()
+        .filter(|e| e["function"] == "from_le_bytes_u64")
+        .map(|e| e["kind"].as_str().unwrap().to_string())
+        .filter(|kind| kind.starts_with("call_"))
+        .collect();
+    assert_eq!(
+        calls,
+        ["call_entry", "call_exit"],
+        "from_le_bytes_u64 call/return"
+    );
+    assert_eq!(int(last_value(&doc, BORROW_FIXTURE, "count")), 8);
+}

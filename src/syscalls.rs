@@ -334,30 +334,43 @@ declare_builtin_function!(
         let remaining = ContextObject::get_remaining(ctx);
         ctx.syscall_state().push(
             "sol_log_compute_units_",
-            format!("remaining={remaining}"),
+            format!("compute_units_remaining={remaining}"),
         );
         Ok(0)
     }
 );
 
 declare_builtin_function!(
-    /// ``sol_log_data(slice_ptr, slice_len)`` -- log raw binary data.
-    /// Used by programs that call ``sol_log_data!(..)`` directly.
+    /// ``sol_log_data(fields_ptr, fields_len)`` -- log binary data.
+    /// ``fields_ptr`` addresses ``fields_len`` slice descriptors (a
+    /// ``&[&[u8]]``: a VM address and a length, 8 bytes each), as
+    /// ``solana_program::log::sol_log_data`` passes them.  The payload is
+    /// each field in base64, space-separated, which is how the runtime
+    /// renders it in its ``Program data:`` log line.  A descriptor or a
+    /// field outside the program's memory faults the program, as on chain.
     SyscallSolLogData,
     fn rust(
         ctx: &mut crate::executor::RecorderContext,
-        slice_ptr: u64,
-        slice_len: u64,
+        fields_ptr: u64,
+        fields_len: u64,
         _c: u64,
         _d: u64,
         _e: u64,
     ) -> Result<u64, Box<dyn std::error::Error>> {
-        let bytes = read_slice(&ctx.memory_mapping, slice_ptr, slice_len)
-            .unwrap_or_default();
-        ctx.syscall_state().push(
-            "sol_log_data",
-            stringify_payload(&bytes),
-        );
+        use base64::Engine as _;
+        let descriptors = read_slice(
+            &ctx.memory_mapping,
+            fields_ptr,
+            fields_len.saturating_mul(16),
+        )?;
+        let mut fields = Vec::with_capacity(descriptors.len() / 16);
+        for descriptor in descriptors.chunks_exact(16) {
+            let addr = u64::from_le_bytes(descriptor[..8].try_into().unwrap());
+            let len = u64::from_le_bytes(descriptor[8..].try_into().unwrap());
+            let field = read_slice(&ctx.memory_mapping, addr, len)?;
+            fields.push(base64::engine::general_purpose::STANDARD.encode(field));
+        }
+        ctx.syscall_state().push("sol_log_data", fields.join(" "));
         Ok(0)
     }
 );

@@ -3333,7 +3333,7 @@ fn test_sol_log_data_compute_test_via_ct_print_full() {
             ("Write".to_string(), "about to log binary event".to_string(),),
             (
                 "TraceLogEvent".to_string(),
-                "data:&[b\"event\", &payload]".to_string(),
+                "data:&[b\"event\".as_slice(), &payload.to_le_bytes()]".to_string(),
             ),
             (
                 "TraceLogEvent".to_string(),

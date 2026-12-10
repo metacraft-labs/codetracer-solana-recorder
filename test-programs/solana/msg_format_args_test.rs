@@ -6,19 +6,19 @@
 //!   msg!("from {} to {}", src, dst);
 //!   msg!("{:?}", account_data);
 //!
-//! Today the recorder's `extract_macro_string_arg` only captures the
-//! literal format string — `msg!("balance: {}", balance)` produces an
-//! io_event with text `balance: {}` (no substitution).  The strict
-//! test below pins the present-day shape; an `#[ignore]`d sibling
-//! captures the spec-correct expectation (substituted text) until the
-//! format-arg interpolation path lands.
+//! Compiled for the SBF VM, `msg!` formats its arguments and logs the
+//! text through the `sol_log_` syscall, so a recording of the compiled
+//! program carries the substituted text (`balance: 100`).  Recorded
+//! from synthetic register snapshots, the recorder sees no runtime
+//! values and records the literal format string (`balance: {}`); it
+//! does not guess the arguments from the source text.
 
 #![allow(dead_code)]
 
 /// Stand-in for `solana_msg::msg!`.
 macro_rules! msg {
     ($($arg:tt)*) => {{
-        let _ = format!($($arg)*);
+        sol_log(&format!($($arg)*));
     }};
 }
 
@@ -33,4 +33,18 @@ fn compute(balance: i64, delta: i64) -> i64 {
 
 pub fn process_instruction() -> i64 {
     compute(100, 50)
+}
+
+/// `msg!`'s output channel: the `sol_log_` syscall when compiled for the
+/// SBF VM (what `solana_program::log::sol_log` calls), nothing elsewhere.
+fn sol_log(message: &str) {
+    #[cfg(target_os = "solana")]
+    {
+        extern "C" {
+            fn sol_log_(message: *const u8, len: u64);
+        }
+        unsafe { sol_log_(message.as_ptr(), message.len() as u64) };
+    }
+    #[cfg(not(target_os = "solana"))]
+    let _ = message;
 }

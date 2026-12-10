@@ -98,6 +98,11 @@ impl ShadowMemory {
         InstructionEffect::Store { addr, size }
     }
 
+    /// Whether the instruction in slot `pc` of `text` stores to memory.
+    pub fn is_store(&self, text: &[u8], pc: u64) -> bool {
+        decode(text, pc).is_some_and(|insn| self.store_kind(insn.opc).is_some())
+    }
+
     /// Store width in bytes, and whether the stored value comes from a
     /// register (as opposed to the immediate), for a store opcode.
     fn store_kind(&self, opc: u8) -> Option<(usize, bool)> {
