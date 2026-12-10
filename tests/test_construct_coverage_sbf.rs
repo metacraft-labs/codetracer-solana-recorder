@@ -299,10 +299,33 @@ fn test_msg_format_args_interpolated() {
         .collect();
     assert_eq!(io_events(&doc), logged, "the program's msg! output");
 
-    assert_eq!(int(last_value(&doc, MSG_FIXTURE, "balance")), 100);
+    // Each msg! line's steps show the arguments it formats as locals.  The
+    // last step on the line is checked: at opt-level 0 the line before
+    // can still be storing its result when the msg! line first steps.
+    for (line, args) in [
+        (26, &[("balance", 100)][..]),
+        (28, &[("balance", 100), ("new_balance", 150)][..]),
+        (30, &[("doubled", 300)][..]),
+    ] {
+        let (_, vars) = fixture_steps(&doc, MSG_FIXTURE)
+            .into_iter()
+            .rfind(|(l, _)| *l == line)
+            .unwrap_or_else(|| {
+                let lines: Vec<u64> = fixture_steps(&doc, MSG_FIXTURE)
+                    .iter()
+                    .map(|s| s.0)
+                    .collect();
+                panic!("no step at the msg! on line {line}; steps at {lines:?}")
+            });
+        for (name, value) in args {
+            let var = vars
+                .iter()
+                .find(|v| v["varname"] == *name)
+                .unwrap_or_else(|| panic!("no `{name}` at line {line}: {vars:?}"));
+            assert_eq!(int(&var["value"]), *value, "`{name}` at line {line}");
+        }
+    }
     assert_eq!(int(last_value(&doc, MSG_FIXTURE, "delta")), 50);
-    assert_eq!(int(last_value(&doc, MSG_FIXTURE, "new_balance")), 150);
-    assert_eq!(int(last_value(&doc, MSG_FIXTURE, "doubled")), 300);
 
     // The formatted message reaches `sol_log` as a `&str` local holding
     // the same text.
@@ -498,6 +521,15 @@ fn test_iterator_closures_step_events_inside_lambda() {
         "`a.lamports_value` in each map call"
     );
 
+    // The adaptor chain's calls are balanced: each closure frame (and
+    // every other frame opened inside the program) returned.
+    assert!(
+        stack
+            .iter()
+            .all(|(name, _, _)| name == "<toplevel>" || name == "entrypoint"),
+        "frames left open: {:?}",
+        stack.iter().map(|(name, _, _)| name).collect::<Vec<_>>()
+    );
     assert_eq!(int(last_value(&doc, CLOSURES_FIXTURE, "signer_count")), 2);
     assert_eq!(
         int(last_value(&doc, CLOSURES_FIXTURE, "total_lamports")),
@@ -774,6 +806,12 @@ fn test_memory_borrow_slice_decoding() {
         .map(|e| e["kind"].as_str().unwrap().to_string())
         .filter(|kind| kind.starts_with("call_"))
         .collect();
+    let returned = events(&doc)
+        .iter()
+        .find(|e| e["kind"] == "call_exit" && e["function"] == "from_le_bytes_u64")
+        .map(|e| &e["return_value"])
+        .expect("from_le_bytes_u64 returns");
+    assert_eq!(int(returned), 8, "the parsed integer is the return value");
     assert_eq!(
         calls,
         ["call_entry", "call_exit"],

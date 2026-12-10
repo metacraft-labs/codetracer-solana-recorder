@@ -15,8 +15,8 @@
 
 #![allow(dead_code)]
 
-/// Stand-in for `solana_msg::msg!`.
-macro_rules! msg {
+/// Stand-in for `solana_msg::msg!`, debug-located at its call site as the real one is.
+#[collapse_debuginfo(yes)] macro_rules! msg {
     ($($arg:tt)*) => {{
         sol_log(&format!($($arg)*));
     }};
