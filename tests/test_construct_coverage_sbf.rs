@@ -62,15 +62,20 @@ fn fixture_path(fixture: &str) -> PathBuf {
 /// `cargo-build-sbf` prepares a shared SDK directory on first use and races
 /// with itself when two builds start at once; the cache also lets two tests
 /// share one recording of the same program.
-static RECORDINGS: Mutex<BTreeMap<String, Value>> = Mutex::new(BTreeMap::new());
+static RECORDINGS: Mutex<BTreeMap<String, (Value, Vec<u8>)>> = Mutex::new(BTreeMap::new());
 
 /// Compile `fixture` with `entrypoint` calling `entry` (an expression over
 /// the module `fixture`), record it, and return ct-print's `--full` document.
 fn record_fixture(fixture: &str, entry: &str) -> Value {
+    record_fixture_with_elf(fixture, entry).0
+}
+
+/// [`record_fixture`], also returning the compiled ELF that was recorded.
+fn record_fixture_with_elf(fixture: &str, entry: &str) -> (Value, Vec<u8>) {
     let mut recordings = RECORDINGS.lock().unwrap_or_else(|e| e.into_inner());
     let key = format!("{fixture}\0{entry}");
-    if let Some(doc) = recordings.get(&key) {
-        return doc.clone();
+    if let Some(recording) = recordings.get(&key) {
+        return recording.clone();
     }
     let cargo_build_sbf = find_on_path("cargo-build-sbf").unwrap_or_else(|| {
         panic!(
@@ -157,8 +162,9 @@ fn record_fixture(fixture: &str, entry: &str) -> Value {
     );
     let doc: Value =
         serde_json::from_slice(&output.stdout).expect("ct-print --full must emit valid JSON");
-    recordings.insert(key, doc.clone());
-    doc
+    let elf = std::fs::read(&elf).unwrap_or_else(|e| panic!("read {}: {e}", elf.display()));
+    recordings.insert(key, (doc.clone(), elf.clone()));
+    (doc, elf)
 }
 
 // ===========================================================================
@@ -939,4 +945,139 @@ fn test_memory_borrow_slice_decoding() {
         "from_le_bytes_u64 call/return"
     );
     assert_eq!(int(last_value(&doc, BORROW_FIXTURE, "count")), 8);
+}
+
+// ===========================================================================
+// Compute units, against the on-chain runtime
+// ===========================================================================
+
+const COMPUTE_FIXTURE: &str = "compute_units_test.rs";
+
+/// The units `record` gives a program (`src/main.rs`).
+const RECORDER_BUDGET: u64 = 1_000_000;
+
+/// Run `elf` as a program in LiteSVM, which executes it in agave's own
+/// runtime (its VM, syscalls and cost table), and return the units each
+/// `sol_log_compute_units` call reported left, with the instruction's
+/// compute-unit limit.  Agave is the reference here, not a mock: what it
+/// reports is what the program would see on chain.
+fn agave_compute_reports(elf: &[u8]) -> (Vec<u64>, u64, Vec<String>) {
+    use litesvm::LiteSVM;
+    use solana_message::{Address, Instruction, Message};
+    use solana_transaction::Transaction;
+
+    let mut svm = LiteSVM::new().with_sigverify(false);
+    let program = Address::new_from_array([0x11; 32]);
+    let payer = Address::new_from_array([0x22; 32]);
+    svm.add_program(program, elf)
+        .unwrap_or_else(|e| panic!("LiteSVM rejects the program: {e:?}"));
+    svm.airdrop(&payer, 1_000_000_000)
+        .unwrap_or_else(|e| panic!("airdrop: {e:?}"));
+    let ix = Instruction {
+        program_id: program,
+        accounts: vec![],
+        data: vec![],
+    };
+    let message = Message::new_with_blockhash(&[ix], Some(&payer), &svm.latest_blockhash());
+    let logs = match svm.send_transaction(Transaction::new_unsigned(message)) {
+        Ok(meta) => meta.logs,
+        Err(failed) => panic!(
+            "the program fails in agave: {:?}\n{:#?}",
+            failed.err, failed.meta.logs
+        ),
+    };
+    let remaining: Vec<u64> = logs
+        .iter()
+        .filter_map(|l| l.strip_prefix("Program consumption: "))
+        .map(|l| {
+            l.strip_suffix(" units remaining")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("unexpected consumption line {l:?}"))
+        })
+        .collect();
+    // "Program <id> consumed <used> of <limit> compute units"
+    let limit = logs
+        .iter()
+        .find_map(|l| {
+            let rest = l.split_once(" consumed ")?.1;
+            let (_, limit) = rest.split_once(" of ")?;
+            limit.strip_suffix(" compute units")?.parse().ok()
+        })
+        .unwrap_or_else(|| panic!("no `consumed .. of ..` line in {logs:#?}"));
+    (remaining, limit, logs)
+}
+
+/// Between two `sol_log_compute_units()` reports the fixture calls
+/// `sol_log_`, `sol_log_64_`, `sol_log_pubkey`, all four mem ops,
+/// `sol_sha256` and `sol_log_data`, each sized so its per-byte charge
+/// counts.  The recorder must charge every one of them as agave does: the
+/// units each report says were spent so far (budget minus remaining) equal
+/// agave's for the same ELF, instruction for instruction and syscall for
+/// syscall.  What the program logged matches agave's log lines, and
+/// `sol_memcmp_` stores the difference of the first unequal bytes, as
+/// agave does (9 - 3 here), not just its sign.
+#[test]
+fn test_compute_units_match_agave_cost_table() {
+    let (doc, elf) = record_fixture_with_elf(COMPUTE_FIXTURE, "fixture::spend_and_report()");
+    let ours: Vec<u64> = io_events(&doc)
+        .iter()
+        .filter(|e| e.1 == "SolanaCompute")
+        .map(|e| {
+            e.2.strip_prefix("compute_units_remaining=")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("`compute_units_remaining=<n>`, got {:?}", e.2))
+        })
+        .collect();
+    let (theirs, limit, logs) = agave_compute_reports(&elf);
+    assert_eq!(theirs.len(), 2, "agave reports twice: {logs:#?}");
+    assert_eq!(ours.len(), 2, "the recorder reports twice: {ours:?}");
+    let spent_ours: Vec<u64> = ours.iter().map(|r| RECORDER_BUDGET - r).collect();
+    let spent_agave: Vec<u64> = theirs.iter().map(|r| limit - r).collect();
+    assert_eq!(
+        spent_ours, spent_agave,
+        "units spent at each report, recorder vs agave (agave logs: {logs:#?})"
+    );
+    // The count itself, for this fixture as the pinned platform tools
+    // compile it (opt-level 0): 104 units before the first report, 4771
+    // by the second.  The syscalls between the reports cost most of that
+    // (2500 for the hashed 5000-byte slice alone), so the comparison is
+    // not between two near-empty meters.
+    assert_eq!(
+        ours,
+        [RECORDER_BUDGET - 104, RECORDER_BUDGET - 4771],
+        "remaining units at each report"
+    );
+
+    // What the program logged is what agave logged: `msg`-style lines
+    // (`sol_log_`, `sol_log_64_`'s five hex values, `sol_log_pubkey`'s
+    // base58 key) and the `sol_log_data` fields, which carry the
+    // `sol_sha256` digest, so the digest is agave's too.
+    let io = io_events(&doc);
+    let our_logs: Vec<String> = io
+        .iter()
+        .filter_map(|(_, tag, text)| match tag.as_str() {
+            "SolanaMsg" => Some(format!("Program log: {text}")),
+            "SolanaLogData" => text
+                .strip_prefix("data:")
+                .map(|d| format!("Program data: {d}")),
+            _ => None,
+        })
+        .collect();
+    let agave_logs: Vec<String> = logs
+        .iter()
+        .filter(|l| l.starts_with("Program log: ") || l.starts_with("Program data: "))
+        .cloned()
+        .collect();
+    assert_eq!(our_logs.len(), 4, "four logs: {io:?}");
+    assert_eq!(our_logs, agave_logs, "logged output, recorder vs agave");
+
+    let order: Vec<i64> = changes(values_of(&doc, COMPUTE_FIXTURE, "order"))
+        .into_iter()
+        .map(int)
+        .collect();
+    assert_eq!(
+        order.last(),
+        Some(&6),
+        "sol_memcmp_ result, as agave stores it"
+    );
 }

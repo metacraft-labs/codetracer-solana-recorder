@@ -44,6 +44,11 @@
 //! recorder-internal counter for.
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
+
+use solana_program_runtime::execution_budget::{
+    SVMTransactionExecutionBudget, SVMTransactionExecutionCost,
+};
 
 use solana_sbpf::{
     declare_builtin_function,
@@ -181,9 +186,44 @@ fn read_slice(
     }
 }
 
-/// agave's ``syscall_base_cost``: what a syscall costs before its
-/// per-item and per-byte charges.
-const SYSCALL_BASE_COST: u64 = 100;
+/// agave's syscall cost table, at its defaults: what the runtime charges
+/// each syscall (``SVMTransactionExecutionCost::default()``, the table
+/// agave executes programs with).  Every handler below charges from it
+/// through [`charge`] or [`charge_mem_op`], so the units a program sees
+/// left (``sol_log_compute_units_``) and where it runs out of them are
+/// the runtime's.
+fn cost() -> &'static SVMTransactionExecutionCost {
+    static COST: OnceLock<SVMTransactionExecutionCost> = OnceLock::new();
+    COST.get_or_init(SVMTransactionExecutionCost::default)
+}
+
+/// agave's ``sha256_max_slices``: the most slices one ``sol_sha256`` call
+/// may hash.
+fn sha256_max_slices() -> u64 {
+    SVMTransactionExecutionBudget::new_with_defaults(false).sha256_max_slices
+}
+
+/// What agave's ``mem_op_consume`` charges a mem op over ``n`` bytes: the
+/// mem-op base cost, or one unit per ``cpi_bytes_per_unit`` bytes when
+/// that is more.
+fn charge_mem_op(
+    ctx: &mut crate::executor::RecorderContext,
+    n: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cost = cost();
+    charge(
+        ctx,
+        cost.mem_op_base_cost
+            .max(n.checked_div(cost.cpi_bytes_per_unit).unwrap_or(u64::MAX)),
+    )
+}
+
+/// A syscall error with agave's name for it.
+fn syscall_error(message: &str) -> Box<dyn std::error::Error> {
+    Box::new(EbpfError::SyscallError(Box::new(std::io::Error::other(
+        message.to_string(),
+    ))))
+}
 
 /// Charge `amount` compute units, failing the syscall (and so the
 /// program) when fewer remain, as agave's ``consume_compute_meter`` does.
@@ -194,9 +234,7 @@ fn charge(
     let remaining = ContextObject::get_remaining(ctx);
     ContextObject::consume(ctx, amount);
     if amount > remaining {
-        return Err(Box::new(EbpfError::SyscallError(Box::new(
-            std::io::Error::other("ComputationalBudgetExceeded"),
-        ))));
+        return Err(syscall_error("ComputationalBudgetExceeded"));
     }
     Ok(())
 }
@@ -260,6 +298,8 @@ declare_builtin_function!(
         column: u64,
         _e: u64,
     ) -> Result<u64, Box<dyn std::error::Error>> {
+        // agave charges the length of the file name, and no base cost.
+        charge(ctx, file_len)?;
         let file = read_slice(&ctx.memory_mapping, file_ptr, file_len)
             .map(|b| stringify_payload(&b))
             .unwrap_or_else(|_| "<unreadable>".to_string());
@@ -287,6 +327,7 @@ declare_builtin_function!(
         _d: u64,
         _e: u64,
     ) -> Result<u64, Box<dyn std::error::Error>> {
+        charge(ctx, cost().syscall_base_cost.max(msg_len))?;
         let bytes = read_slice(&ctx.memory_mapping, msg_ptr, msg_len)?;
         let text = stringify_payload(&bytes);
         ctx.syscall_state().push("sol_log_", text);
@@ -307,9 +348,11 @@ declare_builtin_function!(
         d: u64,
         e: u64,
     ) -> Result<u64, Box<dyn std::error::Error>> {
+        charge(ctx, cost().log_64_units)?;
+        // The runtime's own rendering of the five values.
         ctx.syscall_state().push(
             "sol_log_64_",
-            format!("{a:#x} {b:#x} {c:#x} {d:#x} {e:#x}"),
+            format!("{a:#x}, {b:#x}, {c:#x}, {d:#x}, {e:#x}"),
         );
         Ok(0)
     }
@@ -317,7 +360,8 @@ declare_builtin_function!(
 
 declare_builtin_function!(
     /// ``sol_log_pubkey(pubkey_ptr)`` -- read 32 bytes from
-    /// ``pubkey_ptr`` and log as a base58-ish hex preview.
+    /// ``pubkey_ptr`` and log them in base58, as the runtime does.  A key
+    /// outside the program's memory faults the program, as on chain.
     SyscallSolLogPubkey,
     fn rust(
         ctx: &mut crate::executor::RecorderContext,
@@ -327,11 +371,11 @@ declare_builtin_function!(
         _d: u64,
         _e: u64,
     ) -> Result<u64, Box<dyn std::error::Error>> {
-        let bytes = read_slice(&ctx.memory_mapping, pubkey_ptr, 32)
-            .unwrap_or_default();
+        charge(ctx, cost().log_pubkey_units)?;
+        let bytes = read_slice(&ctx.memory_mapping, pubkey_ptr, 32)?;
         ctx.syscall_state().push(
             "sol_log_pubkey",
-            stringify_payload(&bytes),
+            crate::account_decoder::bs58_encode(&bytes),
         );
         Ok(0)
     }
@@ -350,7 +394,7 @@ declare_builtin_function!(
         _d: u64,
         _e: u64,
     ) -> Result<u64, Box<dyn std::error::Error>> {
-        charge(ctx, SYSCALL_BASE_COST)?;
+        charge(ctx, cost().syscall_base_cost)?;
         let remaining = ContextObject::get_remaining(ctx);
         ctx.syscall_state().push(
             "sol_log_compute_units_",
@@ -383,13 +427,14 @@ declare_builtin_function!(
         _e: u64,
     ) -> Result<u64, Box<dyn std::error::Error>> {
         use base64::Engine as _;
-        charge(ctx, SYSCALL_BASE_COST)?;
+        let base = cost().syscall_base_cost;
+        charge(ctx, base)?;
         let descriptors = read_slice(
             &ctx.memory_mapping,
             fields_ptr,
             fields_len.saturating_mul(16),
         )?;
-        charge(ctx, SYSCALL_BASE_COST.saturating_mul(fields_len))?;
+        charge(ctx, base.saturating_mul(fields_len))?;
         let descriptors: Vec<(u64, u64)> = descriptors
             .chunks_exact(16)
             .map(|d| {
@@ -415,9 +460,9 @@ declare_builtin_function!(
 
 declare_builtin_function!(
     /// ``sol_memcpy_(dst, src, n)`` -- byte copy between two virtual
-    /// addresses.  The on-chain runtime asserts non-overlap; we
-    /// preserve that semantic since programs that need overlap-safe
-    /// copy reach for ``sol_memmove_`` instead.
+    /// addresses.  Overlapping ranges fail the program with
+    /// ``CopyOverlapping``, as on chain (after the charge, as there);
+    /// programs that need an overlap-safe copy call ``sol_memmove_``.
     SyscallSolMemcpy,
     fn rust(
         ctx: &mut crate::executor::RecorderContext,
@@ -431,6 +476,15 @@ declare_builtin_function!(
             "sol_memcpy_",
             format!("dst={dst_addr:#x} src={src_addr:#x} n={n}"),
         );
+        charge_mem_op(ctx, n)?;
+        let overlapping = if src_addr > dst_addr {
+            src_addr.saturating_sub(dst_addr) < n
+        } else {
+            dst_addr.saturating_sub(src_addr) < n
+        };
+        if overlapping {
+            return Err(syscall_error("CopyOverlapping"));
+        }
         if n == 0 {
             return Ok(0);
         }
@@ -442,12 +496,10 @@ declare_builtin_function!(
             solana_sbpf::error::ProgramResult::Ok(a) => a,
             solana_sbpf::error::ProgramResult::Err(e) => return Err(Box::new(e)),
         };
+        // The VM ranges do not overlap; their host ranges might still
+        // (two regions can share host memory), so copy as memmove does.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                src_host as *const u8,
-                dst_host as *mut u8,
-                n as usize,
-            );
+            std::ptr::copy(src_host as *const u8, dst_host as *mut u8, n as usize);
         }
         let written = unsafe { std::slice::from_raw_parts(dst_host as *const u8, n as usize) };
         ctx.syscall_state().record_write(dst_addr, written);
@@ -470,6 +522,7 @@ declare_builtin_function!(
             "sol_memmove_",
             format!("dst={dst_addr:#x} src={src_addr:#x} n={n}"),
         );
+        charge_mem_op(ctx, n)?;
         if n == 0 {
             return Ok(0);
         }
@@ -506,6 +559,7 @@ declare_builtin_function!(
             "sol_memset_",
             format!("dst={dst_addr:#x} val={val:#x} n={n}"),
         );
+        charge_mem_op(ctx, n)?;
         if n == 0 {
             return Ok(0);
         }
@@ -523,8 +577,9 @@ declare_builtin_function!(
 );
 
 declare_builtin_function!(
-    /// ``sol_memcmp_(s1, s2, n, result_ptr)`` -- compare ``n`` bytes,
-    /// store -1/0/1 at ``result_ptr``.
+    /// ``sol_memcmp_(s1, s2, n, result_ptr)`` -- compare ``n`` bytes and
+    /// store at ``result_ptr`` what the runtime stores: the difference of
+    /// the first two unequal bytes (``s1[i] - s2[i]``), or 0.
     SyscallSolMemcmp,
     fn rust(
         ctx: &mut crate::executor::RecorderContext,
@@ -538,6 +593,7 @@ declare_builtin_function!(
             "sol_memcmp_",
             format!("s1={s1_addr:#x} s2={s2_addr:#x} n={n}"),
         );
+        charge_mem_op(ctx, n)?;
         let cmp_val: i32 = if n == 0 {
             0
         } else {
@@ -551,11 +607,10 @@ declare_builtin_function!(
             };
             let a = unsafe { std::slice::from_raw_parts(s1_host as *const u8, n as usize) };
             let b = unsafe { std::slice::from_raw_parts(s2_host as *const u8, n as usize) };
-            match a.cmp(b) {
-                std::cmp::Ordering::Less => -1,
-                std::cmp::Ordering::Equal => 0,
-                std::cmp::Ordering::Greater => 1,
-            }
+            a.iter()
+                .zip(b)
+                .find(|(x, y)| x != y)
+                .map_or(0, |(x, y)| i32::from(*x) - i32::from(*y))
         };
         let result_host = match ctx
             .memory_mapping
@@ -613,6 +668,69 @@ declare_builtin_function!(
     }
 );
 
+declare_builtin_function!(
+    /// ``sol_sha256(vals_ptr, vals_len, result_ptr)`` -- SHA-256 of the
+    /// concatenation of ``vals_len`` byte slices (``&[&[u8]]`` descriptors
+    /// at ``vals_ptr``, as ``solana_program::hash::hashv`` passes them),
+    /// written to the 32 bytes at ``result_ptr``.  Charged as agave
+    /// charges it, in its order: more than ``sha256_max_slices`` slices
+    /// fail with ``TooManySlices`` before any charge; then the base cost;
+    /// then, per slice once it is readable, the mem-op base cost or
+    /// ``sha256_byte_cost`` per two bytes, whichever is more.
+    SyscallSolSha256,
+    fn rust(
+        ctx: &mut crate::executor::RecorderContext,
+        vals_addr: u64,
+        vals_len: u64,
+        result_addr: u64,
+        _d: u64,
+        _e: u64,
+    ) -> Result<u64, Box<dyn std::error::Error>> {
+        use sha2::Digest as _;
+        if vals_len > sha256_max_slices() {
+            return Err(syscall_error("TooManySlices"));
+        }
+        let cost = cost();
+        charge(ctx, cost.sha256_base_cost)?;
+        if let solana_sbpf::error::ProgramResult::Err(e) =
+            ctx.memory_mapping.map(AccessType::Store, result_addr, 32)
+        {
+            return Err(Box::new(e));
+        }
+        let mut hasher = sha2::Sha256::new();
+        if vals_len > 0 {
+            let descriptors =
+                read_slice(&ctx.memory_mapping, vals_addr, vals_len.saturating_mul(16))?;
+            for d in descriptors.chunks_exact(16) {
+                let addr = u64::from_le_bytes(d[..8].try_into().unwrap());
+                let len = u64::from_le_bytes(d[8..].try_into().unwrap());
+                let bytes = read_slice(&ctx.memory_mapping, addr, len)?;
+                charge(
+                    ctx,
+                    cost.mem_op_base_cost
+                        .max(cost.sha256_byte_cost.saturating_mul(len / 2)),
+                )?;
+                hasher.update(&bytes);
+            }
+        }
+        let digest = hasher.finalize();
+        let result_host = match ctx.memory_mapping.map(AccessType::Store, result_addr, 32) {
+            solana_sbpf::error::ProgramResult::Ok(a) => a,
+            solana_sbpf::error::ProgramResult::Err(e) => return Err(Box::new(e)),
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(digest.as_ptr(), result_host as *mut u8, 32);
+        }
+        let state = ctx.syscall_state();
+        state.push(
+            "sol_sha256",
+            digest.iter().map(|b| format!("{b:02x}")).collect(),
+        );
+        state.record_write(result_addr, &digest);
+        Ok(0)
+    }
+);
+
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
@@ -643,6 +761,7 @@ pub fn register(
     SyscallSolMemset::register(&mut loader, "sol_memset_")?;
     SyscallSolMemcmp::register(&mut loader, "sol_memcmp_")?;
     SyscallSolAllocFree::register(&mut loader, "sol_alloc_free_")?;
+    SyscallSolSha256::register(&mut loader, "sol_sha256")?;
     Ok(loader)
 }
 
@@ -666,11 +785,11 @@ mod tests {
         let loader = BuiltinProgram::<crate::executor::RecorderContext>::new_loader(config.clone());
         let loader = register(loader).expect("register should not error");
         let registry = loader.get_function_registry();
-        // 12 syscalls declared above.
+        // 13 syscalls declared above.
         assert_eq!(
             registry.iter().count(),
-            12,
-            "register should add exactly the 12 declared syscalls"
+            13,
+            "register should add exactly the 13 declared syscalls"
         );
         // Spot-check a few names by their hash.
         for name in ["sol_log_", "sol_panic_", "sol_memcpy_"] {
@@ -893,5 +1012,69 @@ mod tests {
         let (result, log) = run_assembled(asm, input, 5_000);
         assert!(budget_exceeded(&result), "5 000 units do not: {result:?}");
         assert!(log.is_empty(), "nothing is logged: {log:?}");
+    }
+
+    fn failed_with(result: &solana_sbpf::error::ProgramResult, error: &str) -> bool {
+        matches!(result, solana_sbpf::error::ProgramResult::Err(_))
+            && format!("{result:?}").contains(error)
+    }
+
+    /// `sol_memcpy_` over overlapping ranges fails the program with
+    /// `CopyOverlapping`, as on chain; adjacent ranges copy.
+    #[test]
+    fn sol_memcpy_rejects_overlapping_ranges() {
+        let program = |src_offset: u32| {
+            format!(
+                "lddw r1, 0x400000000\n lddw r2, {:#x}\n mov64 r3, 8\n \
+                 syscall sol_memcpy_\n exit",
+                0x4_0000_0000u64 + u64::from(src_offset)
+            )
+        };
+        let (result, _) = run_assembled(&program(4), vec![0u8; 16], 1_000);
+        assert!(failed_with(&result, "CopyOverlapping"), "{result:?}");
+        let (result, _) = run_assembled(&program(8), vec![0u8; 16], 1_000);
+        assert!(
+            matches!(result, solana_sbpf::error::ProgramResult::Ok(_)),
+            "{result:?}"
+        );
+    }
+
+    /// `sol_sha256` writes the SHA-256 of the concatenated slices to the
+    /// result address and logs it.
+    #[test]
+    fn sol_sha256_hashes_the_slices() {
+        use sha2::Digest as _;
+        // One descriptor at 0, "abc" at 16, the 32-byte result at 32.
+        let mut input = vec![0u8; 64];
+        input[..8].copy_from_slice(&(ebpf::MM_INPUT_START + 16).to_le_bytes());
+        input[8..16].copy_from_slice(&3u64.to_le_bytes());
+        input[16..19].copy_from_slice(b"abc");
+        let asm = "lddw r1, 0x400000000\n mov64 r2, 1\n lddw r3, 0x400000020\n \
+                   syscall sol_sha256\n exit";
+        let (result, log) = run_assembled(asm, input, 1_000);
+        assert!(
+            matches!(result, solana_sbpf::error::ProgramResult::Ok(_)),
+            "{result:?}"
+        );
+        let expected: String = sha2::Sha256::digest(b"abc")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(log, [format!("sol_sha256({expected})")]);
+    }
+
+    /// More slices than agave's `sha256_max_slices` fail with
+    /// `TooManySlices` before anything is charged: a budget too small for
+    /// the base cost still reports the slice count, not the budget.
+    #[test]
+    fn sol_sha256_rejects_too_many_slices_before_charging() {
+        let asm = format!(
+            "lddw r1, 0x400000000\n mov64 r2, {}\n lddw r3, 0x400000000\n \
+             syscall sol_sha256\n exit",
+            sha256_max_slices() + 1
+        );
+        let (result, log) = run_assembled(&asm, vec![0u8; 64], 20);
+        assert!(failed_with(&result, "TooManySlices"), "{result:?}");
+        assert!(log.is_empty(), "{log:?}");
     }
 }
