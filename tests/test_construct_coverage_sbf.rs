@@ -1265,6 +1265,14 @@ fn test_cpi_invoke_signed_real_sdk() {
         Some("SolanaCpi"),
         "the invocation ends the recording: {io:?}"
     );
+    // The recorder does not pretend the callee succeeded: the program
+    // never reaches the `Ok(())` after `invoke_signed` (line 29).
+    let lines: Vec<u64> = sdk_steps(&doc, "process_instruction")
+        .into_iter()
+        .map(|s| s["line"].as_u64().unwrap())
+        .collect();
+    assert!(lines.contains(&28), "steps on invoke_signed: {lines:?}");
+    assert!(!lines.contains(&29), "no step after the CPI: {lines:?}");
 }
 
 /// `spl_token::instruction::transfer(.., amount)` sent with

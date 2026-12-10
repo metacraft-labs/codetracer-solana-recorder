@@ -239,24 +239,6 @@ fn charge(
     Ok(())
 }
 
-/// Stringify a byte payload for the syscall log -- utf8 if possible,
-/// otherwise a short hex preview.  Used by ``sol_log_`` /
-/// ``sol_panic_`` etc. to surface a readable description without
-/// dumping arbitrary binary into ``stderr``.
-fn stringify_payload(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => {
-            let preview: String = bytes.iter().take(32).map(|b| format!("{b:02x}")).collect();
-            if bytes.len() > 32 {
-                format!("hex:{preview}... ({} bytes)", bytes.len())
-            } else {
-                format!("hex:{preview}")
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Syscall declarations
 // ---------------------------------------------------------------------------
@@ -300,9 +282,10 @@ declare_builtin_function!(
     ) -> Result<u64, Box<dyn std::error::Error>> {
         // agave charges the length of the file name, and no base cost.
         charge(ctx, file_len)?;
-        let file = read_slice(&ctx.memory_mapping, file_ptr, file_len)
-            .map(|b| stringify_payload(&b))
-            .unwrap_or_else(|_| "<unreadable>".to_string());
+        // As in agave, an unreadable or non-UTF-8 file name faults the
+        // program instead of panicking it.
+        let file = String::from_utf8(read_slice(&ctx.memory_mapping, file_ptr, file_len)?)
+            .map_err(|_| syscall_error("InvalidString"))?;
         ctx.syscall_state().push(
             "sol_panic_",
             format!("{file}:{line}:{column}"),
@@ -328,8 +311,9 @@ declare_builtin_function!(
         _e: u64,
     ) -> Result<u64, Box<dyn std::error::Error>> {
         charge(ctx, cost().syscall_base_cost.max(msg_len))?;
-        let bytes = read_slice(&ctx.memory_mapping, msg_ptr, msg_len)?;
-        let text = stringify_payload(&bytes);
+        // As in agave, a message that is not UTF-8 faults the program.
+        let text = String::from_utf8(read_slice(&ctx.memory_mapping, msg_ptr, msg_len)?)
+            .map_err(|_| syscall_error("InvalidString"))?;
         ctx.syscall_state().push("sol_log_", text);
         Ok(0)
     }
@@ -850,6 +834,14 @@ declare_builtin_function!(
                         bump[0]
                     ),
                 );
+                // Both outputs must be writable before either is written.
+                for (addr, len) in [(bump_addr, 1), (address_addr, 32)] {
+                    if let solana_sbpf::error::ProgramResult::Err(e) =
+                        ctx.memory_mapping.map(AccessType::Store, addr, len)
+                    {
+                        return Err(Box::new(e));
+                    }
+                }
                 write_bytes(ctx, bump_addr, &bump)?;
                 write_bytes(ctx, address_addr, address.as_ref())?;
                 return Ok(0);
@@ -1210,6 +1202,22 @@ mod tests {
         let (result, log) = run_assembled(asm, input, 5_000);
         assert!(budget_exceeded(&result), "5 000 units do not: {result:?}");
         assert!(log.is_empty(), "nothing is logged: {log:?}");
+    }
+
+    /// `sol_log_` of bytes that are not UTF-8 faults the program with
+    /// `InvalidString`, as in agave, and logs nothing.
+    #[test]
+    fn sol_log_rejects_invalid_utf8() {
+        let asm = "lddw r1, 0x400000000\n mov64 r2, 2\n syscall sol_log_\n exit";
+        let (result, log) = run_assembled(asm, vec![0xff, 0xfe], 1_000);
+        assert!(failed_with(&result, "InvalidString"), "{result:?}");
+        assert!(log.is_empty(), "{log:?}");
+        let (result, log) = run_assembled(asm, b"ok".to_vec(), 1_000);
+        assert!(
+            matches!(result, solana_sbpf::error::ProgramResult::Ok(_)),
+            "{result:?}"
+        );
+        assert_eq!(log, ["sol_log_(ok)"]);
     }
 
     fn failed_with(result: &solana_sbpf::error::ProgramResult, error: &str) -> bool {

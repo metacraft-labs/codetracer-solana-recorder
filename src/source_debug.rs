@@ -49,8 +49,9 @@ const SBF_STACK_ALIGN: u64 = 64;
 /// arguments.  A call with more than five arguments (counting the hidden
 /// return-slot pointer) passes the rest in the caller's frame, starting
 /// at its lowest address (`r10 - 4096`, `r10 - 4088`, ...), and hands the
-/// callee `r10` in `r5`.  Those slots are not the caller's locals, so
-/// accesses there say nothing about its frame size.  16 slots is more
+/// callee `r10` in `r5`.  Those slots are not the caller's locals, so the
+/// caller's stores there say nothing about its frame size (it never loads
+/// them back or takes their address).  16 slots is more
 /// arguments than any SBF call passes in practice; a frame that really
 /// reached this deep would overlap them (the toolchain rejects that).
 const OUTGOING_ARG_BYTES: u64 = 16 * 8;
@@ -386,17 +387,23 @@ impl SourceDebugInfo {
     }
 
     /// Frame size of `function`, recovered from its code and DWARF.
-    /// Accesses to the outgoing stack-argument slots at the bottom of the
-    /// 4 KiB frame ([`OUTGOING_ARG_BYTES`]) do not count.
+    /// In a function that calls, stores to the outgoing stack-argument
+    /// slots at the bottom of the 4 KiB frame ([`OUTGOING_ARG_BYTES`]) do
+    /// not count; loads and address computations there always do.
     fn infer_stack_size(&self, function: &Function, text: &[u8]) -> u64 {
         let args_floor =
             (solana_sbpf::vm::get_stack_frame_size() as u64).saturating_sub(OUTGOING_ARG_BYTES);
-        let mut depth: u64 = 0;
-        let mut reach = |d: u64| {
-            if d <= args_floor {
-                depth = depth.max(d);
-            }
+        let insns = |range: &Range<u64>| {
+            let first = range.start.saturating_sub(self.text_vaddr) / ebpf::INSN_SIZE as u64;
+            let last = range.end.saturating_sub(self.text_vaddr) / ebpf::INSN_SIZE as u64;
+            (first..last).map_while(|pc| crate::sbf_memory::decode(text, pc))
         };
+        // Only a function that calls has outgoing arguments, and it only
+        // ever stores them: loads and address computations always count.
+        let calls = function.body.ranges.iter().any(|range| {
+            insns(range).any(|insn| insn.opc == ebpf::CALL_IMM || insn.opc == ebpf::CALL_REG)
+        });
+        let mut depth: u64 = 0;
         for range in &function.body.ranges {
             let first = range.start.saturating_sub(self.text_vaddr) / ebpf::INSN_SIZE as u64;
             let last = range.end.saturating_sub(self.text_vaddr) / ebpf::INSN_SIZE as u64;
@@ -408,6 +415,7 @@ impl SourceDebugInfo {
                     break;
                 };
                 let class = insn.opc & 0x07;
+                let is_store = class == ebpf::BPF_ST || class == ebpf::BPF_STX;
                 let (dst, src) = (insn.dst as usize, insn.src as usize);
                 let is_fp = |r: usize| r == FRAME_POINTER as usize;
                 // Loads/stores addressed off r10.
@@ -420,14 +428,17 @@ impl SourceDebugInfo {
                     && is_fp(base)
                     && insn.off < 0
                 {
-                    reach(insn.off.unsigned_abs() as u64);
+                    let d = insn.off.unsigned_abs() as u64;
+                    if !(calls && is_store && d > args_floor) {
+                        depth = depth.max(d);
+                    }
                 }
                 if dst < fp_copies.len() && class != ebpf::BPF_ST && class != ebpf::BPF_STX {
                     if insn.opc == ebpf::MOV64_REG {
                         fp_copies[dst] = src < fp_copies.len() && fp_copies[src];
                     } else if insn.opc == ebpf::ADD64_IMM && fp_copies[dst] {
                         if insn.imm < 0 {
-                            reach(insn.imm.unsigned_abs());
+                            depth = depth.max(insn.imm.unsigned_abs());
                         }
                         if !is_fp(dst) {
                             fp_copies[dst] = false;
