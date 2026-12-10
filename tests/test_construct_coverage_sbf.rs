@@ -1358,3 +1358,38 @@ fn test_anchor_program_real_sdk() {
     assert_eq!(logs, ["Instruction: Initialize", "initialized with 42"]);
     assert!(cpi_events(&doc).is_empty(), "no CPI");
 }
+
+/// Spec-correct companion of [`test_cpi_invoke_signed_real_sdk`]: the CPI
+/// is a call that returns, so `process_instruction` goes on to its
+/// `Ok(())` (line 29) after `invoke_signed`.  `record` runs one program
+/// with no ledger and cannot run the System Program, so the recording
+/// stops at the invocation.
+#[test]
+#[ignore = "gap: `record` does not execute CPI callees, so the invocation never returns"]
+fn test_cpi_invoke_signed_real_sdk_cpi_returns() {
+    let doc = record_sdk_crate("cpi_invoke_signed");
+    let lines: Vec<u64> = sdk_steps(&doc, "process_instruction")
+        .into_iter()
+        .map(|s| s["line"].as_u64().unwrap())
+        .collect();
+    assert!(
+        lines.contains(&29),
+        "process_instruction resumes after invoke_signed: {lines:?}"
+    );
+}
+
+/// Spec-correct companion of [`test_spl_token_transfer_real_sdk`]: the
+/// token program's own source (`spl-token`'s `process_transfer`) appears
+/// in the trace under the CPI.  SPL Token is a separate ELF: the recorder
+/// would have to execute it and load its DWARF.
+#[test]
+#[ignore = "gap: the CPI callee (a separate ELF) is neither executed nor source-mapped"]
+fn test_spl_token_transfer_real_sdk_callee_source_mapped() {
+    let doc = record_sdk_crate("spl_token_transfer");
+    assert!(
+        events(&doc)
+            .iter()
+            .any(|e| e["kind"] == "call_entry" && e["function"] == "process_transfer"),
+        "spl-token's process_transfer is a call in the trace"
+    );
+}
