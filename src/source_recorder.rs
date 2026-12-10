@@ -41,6 +41,9 @@ const MAX_VALUE_DEPTH: u32 = 6;
 const MAX_ARRAY_ELEMENTS: u64 = 64;
 /// Longest `&str` rendered as text.
 const MAX_STRING_BYTES: u64 = 4096;
+/// Most array, slice and vector elements rendered in one value, across
+/// all its nesting levels (nested slices may alias the same memory).
+const MAX_VALUE_ELEMENTS: u64 = 4096;
 
 /// Whether `debug` describes the code `exec` ran, i.e. whether a
 /// source-level recording is possible.
@@ -110,6 +113,7 @@ pub fn record_execution(
         function_ids: HashMap::new(),
         manual_stack_frames: exec.manual_stack_frames,
         line_lengths,
+        elements_left: MAX_VALUE_ELEMENTS,
     };
     rec.run(exec, &snapshots);
 
@@ -131,6 +135,9 @@ struct SourceRecorder<'a> {
     /// Per file in `debug.files`: the byte length of each source line (empty
     /// when the file is not readable here).
     line_lengths: Vec<Vec<u32>>,
+    /// Elements the value being decoded may still render, see
+    /// `MAX_VALUE_ELEMENTS`.
+    elements_left: u64,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -252,9 +259,16 @@ impl SourceRecorder<'_> {
                     let decl = function.decl_line;
                     // A one-line function's body is on its header line, so
                     // waiting to leave that line would hide all of it: its
-                    // prologue ends at the first instruction that is not a
-                    // spill to the stack.
-                    let spilling = !function.single_line || memory.is_store(&exec.text, pc);
+                    // prologue ends where the line table marks it, or else
+                    // at the first instruction that is not a spill to the
+                    // stack.
+                    let spilling = if !function.single_line {
+                        true
+                    } else if let Some(end) = function.prologue_end {
+                        addr < end
+                    } else {
+                        memory.is_store(&exec.text, pc)
+                    };
                     if !frame.entered_body
                         && decl != 0
                         && position.line == decl
@@ -547,6 +561,9 @@ impl SourceRecorder<'_> {
         memory: &ShadowMemory,
         depth: u32,
     ) -> ValueRecord {
+        if depth == 0 {
+            self.elements_left = MAX_VALUE_ELEMENTS;
+        }
         let kind = self.kind_of(ty);
         let desc = self.debug.types.get(ty).cloned();
         match desc {
@@ -592,9 +609,8 @@ impl SourceRecorder<'_> {
                 let field_values = members
                     .iter()
                     .map(|(_, offset, t)| {
-                        let size = t.and_then(|t| self.debug.type_size(t)).unwrap_or(0) as usize;
-                        let start = *offset as usize;
-                        match (t, bytes.get(start..start + size)) {
+                        let size = t.and_then(|t| self.debug.type_size(t)).unwrap_or(0);
+                        match (t, slice_at(bytes, *offset, size)) {
                             (Some(t), Some(field)) => {
                                 self.decode_value(*t, field, memory, depth + 1)
                             }
@@ -611,11 +627,15 @@ impl SourceRecorder<'_> {
                 element: Some(element),
                 count: Some(count),
                 ..
-            }) if depth < MAX_VALUE_DEPTH && count <= MAX_ARRAY_ELEMENTS => {
+            }) if depth < MAX_VALUE_DEPTH
+                && count <= MAX_ARRAY_ELEMENTS
+                && count <= self.elements_left =>
+            {
+                self.elements_left -= count;
                 let type_id = self.dwarf_type(ty, kind);
-                let size = self.debug.type_size(element).unwrap_or(0) as usize;
-                let elements = (0..count as usize)
-                    .map(|i| match bytes.get(i * size..(i + 1) * size) {
+                let size = self.debug.type_size(element).unwrap_or(0);
+                let elements = (0..count)
+                    .map(|i| match slice_at(bytes, i.saturating_mul(size), size) {
                         Some(e) => self.decode_value(element, e, memory, depth + 1),
                         None => NONE_VALUE,
                     })
@@ -632,19 +652,23 @@ impl SourceRecorder<'_> {
                 ..
             }) if depth < MAX_VALUE_DEPTH => {
                 let selected = match discriminant {
-                    Some((offset, Some(t))) => {
-                        let size = self.debug.type_size(t).unwrap_or(0) as usize;
-                        let start = offset as usize;
-                        bytes
-                            .get(start..start + size)
-                            .map(le_u64)
-                            .and_then(|value| {
+                    // The tag is compared at its own width: a negative
+                    // discriminant is sign-extended in DWARF but stored in
+                    // the tag's bytes.  An unknown or over-wide tag leaves
+                    // the value raw rather than guessing an arm.
+                    Some((offset, Some(t))) => match self.debug.type_size(t) {
+                        Some(size @ 1..=8) => {
+                            slice_at(bytes, offset, size).map(le_u64).and_then(|value| {
                                 variants
                                     .iter()
-                                    .find(|v| v.discr_value == Some(value))
+                                    .find(|v| {
+                                        v.discr_value.map(|d| truncate(d, size)) == Some(value)
+                                    })
                                     .or_else(|| variants.iter().find(|v| v.discr_value.is_none()))
                             })
-                    }
+                        }
+                        _ => None,
+                    },
                     Some((_, None)) => None,
                     None if variants.len() == 1 => variants.first(),
                     None => None,
@@ -655,9 +679,8 @@ impl SourceRecorder<'_> {
                         let contents = variant
                             .type_ref
                             .and_then(|t| {
-                                let size = self.debug.type_size(t)? as usize;
-                                let start = variant.offset as usize;
-                                let payload = bytes.get(start..start + size)?;
+                                let size = self.debug.type_size(t)?;
+                                let payload = slice_at(bytes, variant.offset, size)?;
                                 Some(self.decode_value(t, payload, memory, depth + 1))
                             })
                             .unwrap_or(NONE_VALUE);
@@ -713,16 +736,20 @@ impl SourceRecorder<'_> {
         if !is_str && !is_slice {
             return None;
         }
-        let field = |offset: u64| bytes.get(offset as usize..offset as usize + 8).map(le_u64);
+        let field = |offset: u64| slice_at(bytes, offset, 8).map(le_u64);
         let address = field(*ptr_offset)?;
         let length = field(*len_offset)?;
         if is_str {
             if length > MAX_STRING_BYTES {
                 return None;
             }
-            let text = std::str::from_utf8(memory.read(address, length as usize)?)
-                .ok()?
-                .to_string();
+            // An empty `&str` points anywhere (often a dangling 0x1).
+            let data = if length == 0 {
+                &[][..]
+            } else {
+                memory.read(address, length as usize)?
+            };
+            let text = std::str::from_utf8(data).ok()?.to_string();
             let type_id = self.named_type(TypeKind::String, name);
             return Some(ValueRecord::String { text, type_id });
         }
@@ -799,10 +826,7 @@ impl SourceRecorder<'_> {
         let len_offset = members.iter().find(|(m, _, _)| m == "len")?.1;
         let buf = members.iter().find(|(m, _, _)| m == "buf")?;
         let pointer_offset = buf.1 + self.first_pointer_offset(buf.2?, 0)?;
-        let field = |at: u64| {
-            let at = (offset + at) as usize;
-            bytes.get(at..at + 8).map(le_u64)
-        };
+        let field = |at: u64| slice_at(bytes, offset.checked_add(at)?, 8).map(le_u64);
         Some((field(pointer_offset)?, field(len_offset)?, element))
     }
 
@@ -836,17 +860,19 @@ impl SourceRecorder<'_> {
         memory: &ShadowMemory,
         depth: u32,
     ) -> Option<ValueRecord> {
-        if length > MAX_ARRAY_ELEMENTS {
+        if length > MAX_ARRAY_ELEMENTS || length > self.elements_left {
             return None;
         }
-        let size = self.debug.type_size(element)? as usize;
+        let size = self.debug.type_size(element)?;
         let data = if length == 0 || size == 0 {
             Vec::new()
         } else {
-            memory.read(address, size * length as usize)?.to_vec()
+            let total = usize::try_from(size.checked_mul(length)?).ok()?;
+            memory.read(address, total)?.to_vec()
         };
-        let elements = (0..length as usize)
-            .map(|i| match data.get(i * size..(i + 1) * size) {
+        self.elements_left -= length;
+        let elements = (0..length)
+            .map(|i| match slice_at(&data, i * size, size) {
                 Some(e) => self.decode_value(element, e, memory, depth + 1),
                 None => NONE_VALUE,
             })
@@ -890,6 +916,23 @@ fn log_event(entry: &SyscallLogEntry) -> Option<(EventLogKind, &'static str, Str
             Some((EventLogKind::Write, "SolanaMsg", entry.payload.clone()))
         }
         _ => None,
+    }
+}
+
+/// `bytes[offset..offset + size]`, `None` when out of range (offsets and
+/// sizes come from the program's DWARF and are not trusted).
+fn slice_at(bytes: &[u8], offset: u64, size: u64) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(usize::try_from(size).ok()?)?;
+    bytes.get(start..end)
+}
+
+/// `value` cut to its low `size` bytes.
+fn truncate(value: u64, size: u64) -> u64 {
+    if size >= 8 {
+        value
+    } else {
+        value & ((1u64 << (size * 8)) - 1)
     }
 }
 

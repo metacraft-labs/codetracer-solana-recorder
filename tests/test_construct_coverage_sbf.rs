@@ -268,6 +268,36 @@ fn ints(value: &Value, is_slice: bool) -> Vec<i64> {
         .collect()
 }
 
+/// For each call of `function`, the values of `name` at the steps of
+/// that call's own frame (not of the calls it makes), in order.
+fn frame_values<'a>(doc: &'a Value, function: &str, name: &str) -> Vec<Vec<&'a Value>> {
+    let mut stack: Vec<(bool, Vec<&Value>)> = Vec::new();
+    let mut frames = Vec::new();
+    for e in events(doc) {
+        match e["kind"].as_str() {
+            Some("call_entry") => stack.push((e["function"] == function, Vec::new())),
+            Some("call_exit") => {
+                if let Some((true, values)) = stack.pop() {
+                    frames.push(values);
+                }
+            }
+            Some("step") => {
+                if let Some((true, values)) = stack.last_mut() {
+                    let vars = e["vars"].as_array();
+                    values.extend(
+                        vars.into_iter()
+                            .flatten()
+                            .filter(|v| v["varname"] == name)
+                            .map(|v| &v["value"]),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    frames
+}
+
 /// `values` with consecutive repeats removed (a local is recorded at every
 /// step while it is in scope).
 fn changes(values: Vec<&Value>) -> Vec<&Value> {
@@ -419,9 +449,9 @@ fn test_sol_log_compute_units_metadata() {
         .unwrap_or_else(|| panic!("`compute_units_remaining=<n>`, got {text:?}"))
         .parse()
         .unwrap_or_else(|e| panic!("remaining units must be an integer in {text:?}: {e}"));
-    // The VM's budget is 1.4M units at most; the program has spent some.
+    // The recorder runs the program with 1M units; it has spent some.
     assert!(
-        remaining > 0 && remaining < 1_400_000,
+        remaining > 0 && remaining < 1_000_000,
         "remaining = {remaining}"
     );
     assert_eq!(
@@ -449,15 +479,15 @@ fn test_iterator_closures_step_events_inside_lambda() {
          fixture::AccountInfo { is_signer: false, lamports_value: 20 }, \
          fixture::AccountInfo { is_signer: true, lamports_value: 30 }])",
     );
-    // For each closure frame: the lines of its own steps and its `a`.
-    let mut stack: Vec<(String, Vec<u64>, Option<Value>)> = Vec::new();
-    let mut closure_calls: Vec<(Vec<u64>, Option<Value>)> = Vec::new();
+    // For each closure frame: the lines of its own steps and `a` at each.
+    let mut stack: Vec<(String, Vec<u64>, Vec<Value>)> = Vec::new();
+    let mut closure_calls: Vec<(Vec<u64>, Vec<Value>)> = Vec::new();
     for e in events(&doc) {
         match e["kind"].as_str() {
             Some("call_entry") => stack.push((
                 e["function"].as_str().unwrap_or("").to_string(),
                 vec![],
-                None,
+                vec![],
             )),
             Some("call_exit") => {
                 if let Some((name, lines, a)) = stack.pop()
@@ -478,7 +508,7 @@ fn test_iterator_closures_step_events_inside_lambda() {
                             .find(|v| v["varname"] == "a")
                             .map(|v| v["value"].clone())
                     }) {
-                        *a = Some(v);
+                        a.push(v);
                     }
                 }
             }
@@ -491,10 +521,11 @@ fn test_iterator_closures_step_events_inside_lambda() {
             .filter(|(lines, _)| lines.contains(&line))
             .map(|(lines, a)| {
                 assert!(lines.iter().all(|l| *l == line), "closure steps {lines:?}");
-                let a = a
-                    .as_ref()
-                    .unwrap_or_else(|| panic!("no `a` in the closure at {line}"));
-                deref(a).clone()
+                // `a` is readable at every step of the call, never a value
+                // left in its stack slot by the previous call.
+                assert_eq!(a.len(), lines.len(), "`a` at each step at {line}");
+                assert!(a.windows(2).all(|w| w[0] == w[1]), "`a` changed: {a:?}");
+                deref(&a[0]).clone()
             })
             .collect()
     };
@@ -550,7 +581,24 @@ const ENUM_FIXTURE: &str = "instruction_enum_dispatch_test.rs";
 #[test]
 fn test_instruction_enum_dispatch_variant_kinds_present() {
     let doc = record_fixture(ENUM_FIXTURE, "fixture::dispatch_each_variant()");
-    let instructions = changes(values_of(&doc, ENUM_FIXTURE, "instruction"));
+    // One value per `dispatch` call: `instruction` holds that call's
+    // variant at every step it is shown (never the previous call's).
+    let per_call = |name: &str| -> Vec<&Value> {
+        frame_values(&doc, "dispatch", name)
+            .into_iter()
+            .map(|values| {
+                let last = *values
+                    .last()
+                    .unwrap_or_else(|| panic!("no `{name}` in dispatch"));
+                assert!(
+                    values.iter().all(|v| *v == last),
+                    "`{name}` changed: {values:?}"
+                );
+                last
+            })
+            .collect()
+    };
+    let instructions = per_call("instruction");
     let variants: Vec<(&str, &Value)> = instructions
         .iter()
         .map(|v| {
@@ -586,10 +634,7 @@ fn test_instruction_enum_dispatch_variant_kinds_present() {
         .filter(|f| f.starts_with("handle_"))
         .collect();
     assert_eq!(handlers, ["handle_init", "handle_update", "handle_close"]);
-    let results: Vec<i64> = changes(values_of(&doc, ENUM_FIXTURE, "result"))
-        .into_iter()
-        .map(int)
-        .collect();
+    let results: Vec<i64> = per_call("result").into_iter().map(int).collect();
     assert_eq!(results, [501, 107, 0], "each handler's result");
 }
 

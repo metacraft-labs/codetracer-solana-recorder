@@ -166,6 +166,9 @@ pub struct Function {
     /// files) is on `decl_line`: a one-line function or closure such as
     /// `|a| a.is_signer`, whose body is its header line.
     pub single_line: bool,
+    /// The first address of the body the line table marks as the end of
+    /// the prologue (`prologue_end`), if any.
+    pub prologue_end: Option<u64>,
 }
 
 impl Function {
@@ -195,6 +198,8 @@ struct LineRow {
     start: u64,
     end: u64,
     position: Option<SourcePosition>,
+    /// The compiler marked `start` as where the function's prologue ends.
+    prologue_end: bool,
 }
 
 /// Machine state a location expression is evaluated against.
@@ -298,14 +303,17 @@ impl SourceDebugInfo {
             .iter()
             .map(|f| info.infer_stack_size(f, text_bytes))
             .collect();
-        let single_line: Vec<bool> = info
+        let shape: Vec<(bool, Option<u64>)> = info
             .functions
             .iter()
-            .map(|f| info.is_single_line(f))
+            .map(|f| (info.is_single_line(f), info.prologue_end(f)))
             .collect();
-        for ((f, size), single_line) in info.functions.iter_mut().zip(sizes).zip(single_line) {
+        for ((f, size), (single_line, prologue_end)) in
+            info.functions.iter_mut().zip(sizes).zip(shape)
+        {
             f.stack_size = size;
             f.single_line = single_line;
+            f.prologue_end = prologue_end;
         }
         Ok(info)
     }
@@ -328,6 +336,25 @@ impl SourceDebugInfo {
         }
     }
 
+    /// The line-table rows inside `function`'s body, in address order
+    /// (`rows` is sorted by start address).
+    fn body_rows<'a>(&'a self, function: &'a Function) -> impl Iterator<Item = &'a LineRow> + 'a {
+        function.body.ranges.iter().flat_map(|range| {
+            let first = self.rows.partition_point(|r| r.start < range.start);
+            self.rows[first..]
+                .iter()
+                .take_while(move |r| r.start < range.end)
+        })
+    }
+
+    /// The first address in `function`'s body marked `prologue_end`.
+    fn prologue_end(&self, function: &Function) -> Option<u64> {
+        self.body_rows(function)
+            .filter(|r| r.prologue_end)
+            .map(|r| r.start)
+            .min()
+    }
+
     /// Whether every line-table row inside `function`'s body that is in
     /// the function's own file is on its `decl_line` (and there is one).
     fn is_single_line(&self, function: &Function) -> bool {
@@ -335,9 +362,7 @@ impl SourceDebugInfo {
             return false;
         }
         let mut lines = self
-            .rows
-            .iter()
-            .filter(|r| function.contains(r.start))
+            .body_rows(function)
             .filter_map(|r| r.position.as_ref())
             .filter(|p| p.line != 0 && Some(p.file) == function.decl_file)
             .map(|p| p.line)
@@ -615,21 +640,27 @@ impl Builder<'_> {
         if let Some(program) = unit.line_program.clone() {
             let header = program.header().clone();
             let mut rows = program.rows();
-            let mut current: Option<(u64, Option<SourcePosition>)> = None;
+            let mut current: Option<(u64, Option<SourcePosition>, bool)> = None;
             // The rows of the sequence being read, and where it started: a
             // sequence that starts below `.text` describes discarded code.
             let mut sequence: Option<(usize, u64)> = None;
             while let Some((_, row)) = rows.next_row()? {
                 let addr = row.address();
                 let (first_row, sequence_start) = *sequence.get_or_insert((self.rows.len(), addr));
-                if let Some((start, position)) = current.take()
-                    && addr > start
-                {
-                    self.rows.push(LineRow {
-                        start,
-                        end: addr,
-                        position,
-                    });
+                // Several rows can share an address; the last one's position
+                // stands, and a prologue end marked on any of them is kept.
+                let mut prologue_end = row.prologue_end();
+                if let Some((start, position, marked)) = current.take() {
+                    if addr > start {
+                        self.rows.push(LineRow {
+                            start,
+                            end: addr,
+                            position,
+                            prologue_end: marked,
+                        });
+                    } else {
+                        prologue_end |= marked;
+                    }
                 }
                 if row.end_sequence() {
                     if sequence_start < self.text_start {
@@ -656,7 +687,7 @@ impl Builder<'_> {
                     }),
                     _ => None,
                 };
-                current = Some((addr, position));
+                current = Some((addr, position, prologue_end));
             }
         }
 
@@ -821,6 +852,7 @@ impl Builder<'_> {
                         encoding: ctx.unit.encoding(),
                         stack_size: 0,
                         single_line: false,
+                        prologue_end: None,
                     });
                     return Ok(());
                 }

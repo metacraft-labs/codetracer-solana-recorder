@@ -181,6 +181,26 @@ fn read_slice(
     }
 }
 
+/// agave's ``syscall_base_cost``: what a syscall costs before its
+/// per-item and per-byte charges.
+const SYSCALL_BASE_COST: u64 = 100;
+
+/// Charge `amount` compute units, failing the syscall (and so the
+/// program) when fewer remain, as agave's ``consume_compute_meter`` does.
+fn charge(
+    ctx: &mut crate::executor::RecorderContext,
+    amount: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let remaining = ContextObject::get_remaining(ctx);
+    ContextObject::consume(ctx, amount);
+    if amount > remaining {
+        return Err(Box::new(EbpfError::SyscallError(Box::new(
+            std::io::Error::other("ComputationalBudgetExceeded"),
+        ))));
+    }
+    Ok(())
+}
+
 /// Stringify a byte payload for the syscall log -- utf8 if possible,
 /// otherwise a short hex preview.  Used by ``sol_log_`` /
 /// ``sol_panic_`` etc. to surface a readable description without
@@ -318,10 +338,8 @@ declare_builtin_function!(
 );
 
 declare_builtin_function!(
-    /// ``sol_log_compute_units_()`` -- log the remaining compute
-    /// budget.  The recorder doesn't enforce compute budgets in the
-    /// same way as on-chain so we report a placeholder; the call is
-    /// still surfaced in the log.
+    /// ``sol_log_compute_units_()`` -- log the compute units the VM
+    /// has left (``compute_units_remaining=<n>``).
     SyscallSolLogComputeUnits,
     fn rust(
         ctx: &mut crate::executor::RecorderContext,
@@ -348,6 +366,10 @@ declare_builtin_function!(
     /// each field in base64, space-separated, which is how the runtime
     /// renders it in its ``Program data:`` log line.  A descriptor or a
     /// field outside the program's memory faults the program, as on chain.
+    /// The call costs what agave charges: the syscall base cost, the base
+    /// cost again per field, and one unit per logged byte; a program that
+    /// cannot pay fails with the budget exceeded, before anything is
+    /// copied, so the payload is bounded by the compute budget.
     SyscallSolLogData,
     fn rust(
         ctx: &mut crate::executor::RecorderContext,
@@ -358,15 +380,28 @@ declare_builtin_function!(
         _e: u64,
     ) -> Result<u64, Box<dyn std::error::Error>> {
         use base64::Engine as _;
+        charge(ctx, SYSCALL_BASE_COST)?;
+        charge(ctx, SYSCALL_BASE_COST.saturating_mul(fields_len))?;
         let descriptors = read_slice(
             &ctx.memory_mapping,
             fields_ptr,
             fields_len.saturating_mul(16),
         )?;
-        let mut fields = Vec::with_capacity(descriptors.len() / 16);
-        for descriptor in descriptors.chunks_exact(16) {
-            let addr = u64::from_le_bytes(descriptor[..8].try_into().unwrap());
-            let len = u64::from_le_bytes(descriptor[8..].try_into().unwrap());
+        let descriptors: Vec<(u64, u64)> = descriptors
+            .chunks_exact(16)
+            .map(|d| {
+                (
+                    u64::from_le_bytes(d[..8].try_into().unwrap()),
+                    u64::from_le_bytes(d[8..].try_into().unwrap()),
+                )
+            })
+            .collect();
+        let total = descriptors
+            .iter()
+            .fold(0u64, |total, (_, len)| total.saturating_add(*len));
+        charge(ctx, total)?;
+        let mut fields = Vec::with_capacity(descriptors.len());
+        for (addr, len) in descriptors {
             let field = read_slice(&ctx.memory_mapping, addr, len)?;
             fields.push(base64::engine::general_purpose::STANDARD.encode(field));
         }
@@ -732,5 +767,115 @@ mod tests {
             log.iter().any(|e| e.starts_with("sol_log_(")),
             "syscall log should contain sol_log_ call; saw: {log:?}"
         );
+    }
+
+    /// Run `asm` (SBPFv3) with `input` mapped at the input region and
+    /// `budget` compute units; the result and the syscall log.
+    fn run_assembled(
+        asm: &str,
+        mut input: Vec<u8>,
+        budget: u64,
+    ) -> (solana_sbpf::error::ProgramResult, Vec<String>) {
+        use solana_sbpf::{
+            memory_region::{MemoryMapping, MemoryRegion},
+            verifier::RequisiteVerifier,
+            vm::EbpfVm,
+        };
+        let config = Config {
+            enable_instruction_meter: true,
+            enabled_sbpf_versions: SBPFVersion::V3..=SBPFVersion::V3,
+            ..Config::default()
+        };
+        let loader = Arc::new(
+            super::register(
+                BuiltinProgram::<crate::executor::RecorderContext>::new_loader(config.clone()),
+            )
+            .expect("register should not error"),
+        );
+        let executable = assemble::<crate::executor::RecorderContext>(asm, loader.clone())
+            .expect("assemble should succeed");
+        executable
+            .verify::<RequisiteVerifier>()
+            .expect("assembled program verifies");
+        let stack_size = config.stack_size();
+        let mut stack = vec![0u8; stack_size];
+        let heap_size = 32 * 1024;
+        let mut heap = vec![0u8; heap_size];
+        let sbpf_version = executable.get_sbpf_version();
+        let regions = vec![
+            MemoryRegion::new_writable(&mut stack, ebpf::MM_STACK_START),
+            MemoryRegion::new_writable(&mut heap, ebpf::MM_HEAP_START),
+            MemoryRegion::new_writable(&mut input, ebpf::MM_INPUT_START),
+        ];
+        let mut context = crate::executor::RecorderContext::new_for_tests(
+            budget,
+            &config,
+            ebpf::MM_HEAP_START,
+            heap_size as u64,
+        );
+        context.memory_mapping = MemoryMapping::new(regions, &config, sbpf_version).unwrap();
+        let mut vm = EbpfVm::new(loader, sbpf_version, &mut context, stack_size);
+        let mut mode = solana_sbpf::vm::ExecutionMode::Interpreted;
+        let mut call_frames = vec![solana_sbpf::vm::CallFrame::default(); config.max_call_depth];
+        let (_, result) = vm.execute_program(&executable, &mut mode, &mut call_frames);
+        let log = context.syscall_state().log_text();
+        (result, log)
+    }
+
+    /// One `&[u8]` descriptor at the start of the input region, pointing
+    /// at `b"event"` right after it, then `sol_log_data(input, 1)`.
+    fn sol_log_data_program() -> (&'static str, Vec<u8>) {
+        let mut input = vec![0u8; 32];
+        input[..8].copy_from_slice(&(ebpf::MM_INPUT_START + 16).to_le_bytes());
+        input[8..16].copy_from_slice(&5u64.to_le_bytes());
+        input[16..21].copy_from_slice(b"event");
+        let asm = "
+            lddw r1, 0x400000000
+            mov64 r2, 1
+            syscall sol_log_data
+            exit
+        ";
+        (asm, input)
+    }
+
+    /// `sol_log_data` logs each field base64-encoded.
+    #[test]
+    fn sol_log_data_logs_fields_base64() {
+        let (asm, input) = sol_log_data_program();
+        let (result, log) = run_assembled(asm, input, 1_000_000);
+        assert!(
+            matches!(result, solana_sbpf::error::ProgramResult::Ok(_)),
+            "{result:?}"
+        );
+        assert_eq!(log, ["sol_log_data(ZXZlbnQ=)"]);
+    }
+
+    /// `sol_log_data` charges the base cost, the base cost per field and
+    /// a unit per byte (205 units here): with fewer left the program
+    /// fails and nothing is logged.
+    #[test]
+    fn sol_log_data_fails_when_the_budget_cannot_pay() {
+        let (asm, input) = sol_log_data_program();
+        let (result, log) = run_assembled(asm, input, 150);
+        assert!(
+            matches!(result, solana_sbpf::error::ProgramResult::Err(_)),
+            "a program that cannot pay must fail: {result:?}"
+        );
+        assert!(log.is_empty(), "nothing is logged: {log:?}");
+
+        // A field count no budget can pay for fails before any read.
+        let (_, input) = sol_log_data_program();
+        let huge = "
+            lddw r1, 0x400000000
+            lddw r2, 0x10000000000
+            syscall sol_log_data
+            exit
+        ";
+        let (result, log) = run_assembled(huge, input, 1_000_000);
+        assert!(
+            matches!(result, solana_sbpf::error::ProgramResult::Err(_)),
+            "{result:?}"
+        );
+        assert!(log.is_empty(), "nothing is logged: {log:?}");
     }
 }
