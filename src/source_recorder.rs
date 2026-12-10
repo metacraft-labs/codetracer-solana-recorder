@@ -44,6 +44,9 @@ const MAX_STRING_BYTES: u64 = 4096;
 /// Most array, slice and vector elements rendered in one value, across
 /// all its nesting levels (nested slices may alias the same memory).
 const MAX_VALUE_ELEMENTS: u64 = 4096;
+/// Most text and raw bytes rendered in one value, and the largest
+/// pointee read to render a reference.
+const MAX_VALUE_BYTES: u64 = 16 * 1024;
 
 /// Whether `debug` describes the code `exec` ran, i.e. whether a
 /// source-level recording is possible.
@@ -114,6 +117,7 @@ pub fn record_execution(
         manual_stack_frames: exec.manual_stack_frames,
         line_lengths,
         elements_left: MAX_VALUE_ELEMENTS,
+        bytes_left: MAX_VALUE_BYTES,
     };
     rec.run(exec, &snapshots);
 
@@ -138,6 +142,9 @@ struct SourceRecorder<'a> {
     /// Elements the value being decoded may still render, see
     /// `MAX_VALUE_ELEMENTS`.
     elements_left: u64,
+    /// Text and raw bytes the value being decoded may still render, see
+    /// `MAX_VALUE_BYTES`.
+    bytes_left: u64,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -563,6 +570,7 @@ impl SourceRecorder<'_> {
     ) -> ValueRecord {
         if depth == 0 {
             self.elements_left = MAX_VALUE_ELEMENTS;
+            self.bytes_left = MAX_VALUE_BYTES;
         }
         let kind = self.kind_of(ty);
         let desc = self.debug.types.get(ty).cloned();
@@ -581,7 +589,7 @@ impl SourceRecorder<'_> {
                 let type_id = self.dwarf_type(ty, kind);
                 let address = le_u64(bytes);
                 let pointee = target.filter(|_| depth < MAX_VALUE_DEPTH).and_then(|t| {
-                    let size = self.debug.type_size(t)?;
+                    let size = self.debug.type_size(t).filter(|s| *s <= MAX_VALUE_BYTES)?;
                     let data = memory.read(address, size as usize)?.to_vec();
                     Some(self.decode_value(t, &data, memory, depth + 1))
                 });
@@ -698,12 +706,17 @@ impl SourceRecorder<'_> {
     }
 
     /// The bytes of a value the recorder cannot structure, as hex.
+    /// Bytes past the value's `MAX_VALUE_BYTES` budget are cut, marked
+    /// by a trailing `..`.
     fn raw_value(&mut self, ty: TypeRef, bytes: &[u8]) -> ValueRecord {
         let type_id = self.dwarf_type(ty, TypeKind::Raw);
-        ValueRecord::Raw {
-            r: bytes.iter().map(|b| format!("{b:02x}")).collect(),
-            type_id,
+        let shown = bytes.len().min(self.bytes_left as usize);
+        self.bytes_left -= shown as u64;
+        let mut r: String = bytes[..shown].iter().map(|b| format!("{b:02x}")).collect();
+        if shown < bytes.len() {
+            r.push_str("..");
         }
+        ValueRecord::Raw { r, type_id }
     }
 
     /// `&str` and `&[T]` as the text or the elements they point at.
@@ -740,9 +753,10 @@ impl SourceRecorder<'_> {
         let address = field(*ptr_offset)?;
         let length = field(*len_offset)?;
         if is_str {
-            if length > MAX_STRING_BYTES {
+            if length > MAX_STRING_BYTES || length > self.bytes_left {
                 return None;
             }
+            self.bytes_left -= length;
             // An empty `&str` points anywhere (often a dangling 0x1).
             let data = if length == 0 {
                 &[][..]
@@ -788,9 +802,10 @@ impl SourceRecorder<'_> {
                 return None;
             }
             let (address, length, _) = self.vector_parts(*vec_type, *vec_offset, bytes)?;
-            if length > MAX_STRING_BYTES {
+            if length > MAX_STRING_BYTES || length > self.bytes_left {
                 return None;
             }
+            self.bytes_left -= length;
             let data = if length == 0 {
                 &[][..]
             } else {

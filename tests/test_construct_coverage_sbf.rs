@@ -329,30 +329,45 @@ fn test_msg_format_args_interpolated() {
         .collect();
     assert_eq!(io_events(&doc), logged, "the program's msg! output");
 
-    // Each msg! line's steps show the arguments it formats as locals.  The
-    // last step on the line is checked: at opt-level 0 the line before
-    // can still be storing its result when the msg! line first steps.
+    // Each msg! line's steps show the arguments it formats as locals, at
+    // every step on the line.  One exception, asserted: at opt-level 0 the
+    // first step on line 28 comes before line 27 has stored `new_balance`
+    // (the lines interleave), so that one step may show the slot's old
+    // contents.
     for (line, args) in [
-        (26, &[("balance", 100)][..]),
-        (28, &[("balance", 100), ("new_balance", 150)][..]),
-        (30, &[("doubled", 300)][..]),
+        (26, &[("balance", 100, 0)][..]),
+        (28, &[("balance", 100, 0), ("new_balance", 150, 1)][..]),
+        (30, &[("doubled", 300, 0)][..]),
     ] {
-        let (_, vars) = fixture_steps(&doc, MSG_FIXTURE)
+        let steps: Vec<&Vec<Value>> = fixture_steps(&doc, MSG_FIXTURE)
             .into_iter()
-            .rfind(|(l, _)| *l == line)
-            .unwrap_or_else(|| {
-                let lines: Vec<u64> = fixture_steps(&doc, MSG_FIXTURE)
-                    .iter()
-                    .map(|s| s.0)
-                    .collect();
-                panic!("no step at the msg! on line {line}; steps at {lines:?}")
-            });
-        for (name, value) in args {
-            let var = vars
+            .filter(|(l, _)| *l == line)
+            .map(|(_, vars)| vars)
+            .collect();
+        assert!(!steps.is_empty(), "no step at the msg! on line {line}");
+        for (name, value, before_store) in args {
+            let values: Vec<i64> = steps
                 .iter()
-                .find(|v| v["varname"] == *name)
-                .unwrap_or_else(|| panic!("no `{name}` at line {line}: {vars:?}"));
-            assert_eq!(int(&var["value"]), *value, "`{name}` at line {line}");
+                .map(|vars| {
+                    let var = vars
+                        .iter()
+                        .find(|v| v["varname"] == *name)
+                        .unwrap_or_else(|| panic!("no `{name}` at line {line}: {vars:?}"));
+                    int(&var["value"])
+                })
+                .collect();
+            let first = values
+                .iter()
+                .position(|v| v == value)
+                .unwrap_or(values.len());
+            assert!(
+                first <= *before_store && values[first..].iter().all(|v| v == value),
+                "`{name}` at line {line}: {values:?}"
+            );
+            assert!(
+                first < values.len(),
+                "`{name}` never {value} at line {line}"
+            );
         }
     }
     assert_eq!(int(last_value(&doc, MSG_FIXTURE, "delta")), 50);
@@ -490,9 +505,8 @@ fn test_iterator_closures_step_events_inside_lambda() {
                 vec![],
             )),
             Some("call_exit") => {
-                if let Some((name, lines, a)) = stack.pop()
-                    && name.starts_with("{closure")
-                {
+                let (name, lines, a) = stack.pop().expect("a call_exit without its call_entry");
+                if name.starts_with("{closure") {
                     closure_calls.push((lines, a));
                 }
             }

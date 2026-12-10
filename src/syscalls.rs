@@ -339,7 +339,8 @@ declare_builtin_function!(
 
 declare_builtin_function!(
     /// ``sol_log_compute_units_()`` -- log the compute units the VM
-    /// has left (``compute_units_remaining=<n>``).
+    /// has left (``compute_units_remaining=<n>``), after charging the
+    /// syscall base cost as agave does.
     SyscallSolLogComputeUnits,
     fn rust(
         ctx: &mut crate::executor::RecorderContext,
@@ -349,6 +350,7 @@ declare_builtin_function!(
         _d: u64,
         _e: u64,
     ) -> Result<u64, Box<dyn std::error::Error>> {
+        charge(ctx, SYSCALL_BASE_COST)?;
         let remaining = ContextObject::get_remaining(ctx);
         ctx.syscall_state().push(
             "sol_log_compute_units_",
@@ -366,10 +368,11 @@ declare_builtin_function!(
     /// each field in base64, space-separated, which is how the runtime
     /// renders it in its ``Program data:`` log line.  A descriptor or a
     /// field outside the program's memory faults the program, as on chain.
-    /// The call costs what agave charges: the syscall base cost, the base
-    /// cost again per field, and one unit per logged byte; a program that
-    /// cannot pay fails with the budget exceeded, before anything is
-    /// copied, so the payload is bounded by the compute budget.
+    /// The call costs what agave charges, in agave's order: the syscall
+    /// base cost, then (once the descriptors are readable) the base cost
+    /// per field and one unit per logged byte.  A program that cannot pay
+    /// fails with the budget exceeded before any field is copied, so the
+    /// payload is bounded by the compute budget.
     SyscallSolLogData,
     fn rust(
         ctx: &mut crate::executor::RecorderContext,
@@ -381,12 +384,12 @@ declare_builtin_function!(
     ) -> Result<u64, Box<dyn std::error::Error>> {
         use base64::Engine as _;
         charge(ctx, SYSCALL_BASE_COST)?;
-        charge(ctx, SYSCALL_BASE_COST.saturating_mul(fields_len))?;
         let descriptors = read_slice(
             &ctx.memory_mapping,
             fields_ptr,
             fields_len.saturating_mul(16),
         )?;
+        charge(ctx, SYSCALL_BASE_COST.saturating_mul(fields_len))?;
         let descriptors: Vec<(u64, u64)> = descriptors
             .chunks_exact(16)
             .map(|d| {
@@ -822,26 +825,34 @@ mod tests {
         (result, log)
     }
 
-    /// One `&[u8]` descriptor at the start of the input region, pointing
-    /// at `b"event"` right after it, then `sol_log_data(input, 1)`.
-    fn sol_log_data_program() -> (&'static str, Vec<u8>) {
-        let mut input = vec![0u8; 32];
-        input[..8].copy_from_slice(&(ebpf::MM_INPUT_START + 16).to_le_bytes());
-        input[8..16].copy_from_slice(&5u64.to_le_bytes());
-        input[16..21].copy_from_slice(b"event");
-        let asm = "
-            lddw r1, 0x400000000
-            mov64 r2, 1
-            syscall sol_log_data
-            exit
-        ";
+    /// `sol_log_data(input, fields.len())` with the `&[u8]` descriptors
+    /// of `fields` at the start of the input region and their bytes
+    /// after them.
+    fn sol_log_data_program(fields: &[&[u8]]) -> (&'static str, Vec<u8>) {
+        let mut input = vec![0u8; 16 * fields.len()];
+        for (i, field) in fields.iter().enumerate() {
+            let addr = ebpf::MM_INPUT_START + input.len() as u64;
+            input[16 * i..16 * i + 8].copy_from_slice(&addr.to_le_bytes());
+            input[16 * i + 8..16 * i + 16].copy_from_slice(&(field.len() as u64).to_le_bytes());
+            input.extend_from_slice(field);
+        }
+        let asm = match fields.len() {
+            1 => "lddw r1, 0x400000000\n mov64 r2, 1\n syscall sol_log_data\n exit",
+            100 => "lddw r1, 0x400000000\n mov64 r2, 100\n syscall sol_log_data\n exit",
+            n => panic!("no program for {n} fields"),
+        };
         (asm, input)
+    }
+
+    fn budget_exceeded(result: &solana_sbpf::error::ProgramResult) -> bool {
+        matches!(result, solana_sbpf::error::ProgramResult::Err(_))
+            && format!("{result:?}").contains("ComputationalBudgetExceeded")
     }
 
     /// `sol_log_data` logs each field base64-encoded.
     #[test]
     fn sol_log_data_logs_fields_base64() {
-        let (asm, input) = sol_log_data_program();
+        let (asm, input) = sol_log_data_program(&[b"event"]);
         let (result, log) = run_assembled(asm, input, 1_000_000);
         assert!(
             matches!(result, solana_sbpf::error::ProgramResult::Ok(_)),
@@ -850,32 +861,37 @@ mod tests {
         assert_eq!(log, ["sol_log_data(ZXZlbnQ=)"]);
     }
 
-    /// `sol_log_data` charges the base cost, the base cost per field and
-    /// a unit per byte (205 units here): with fewer left the program
-    /// fails and nothing is logged.
+    /// One unit per logged byte: a 1000-byte field costs 1200 units with
+    /// the base costs, so 1300 pays for it and 700 does not.
     #[test]
-    fn sol_log_data_fails_when_the_budget_cannot_pay() {
-        let (asm, input) = sol_log_data_program();
-        let (result, log) = run_assembled(asm, input, 150);
+    fn sol_log_data_charges_per_byte() {
+        let field = vec![7u8; 1000];
+        let (asm, input) = sol_log_data_program(&[&field]);
+        let (result, log) = run_assembled(asm, input.clone(), 1300);
         assert!(
-            matches!(result, solana_sbpf::error::ProgramResult::Err(_)),
-            "a program that cannot pay must fail: {result:?}"
+            matches!(result, solana_sbpf::error::ProgramResult::Ok(_)),
+            "1300 units pay for it: {result:?}"
         );
+        assert_eq!(log.len(), 1);
+        let (result, log) = run_assembled(asm, input, 700);
+        assert!(budget_exceeded(&result), "700 units do not: {result:?}");
         assert!(log.is_empty(), "nothing is logged: {log:?}");
+    }
 
-        // A field count no budget can pay for fails before any read.
-        let (_, input) = sol_log_data_program();
-        let huge = "
-            lddw r1, 0x400000000
-            lddw r2, 0x10000000000
-            syscall sol_log_data
-            exit
-        ";
-        let (result, log) = run_assembled(huge, input, 1_000_000);
+    /// The base cost per field: 100 empty fields cost 10 100 units, so
+    /// 11 000 pays for them and 5 000 does not.
+    #[test]
+    fn sol_log_data_charges_per_field() {
+        let empty: Vec<&[u8]> = vec![&[]; 100];
+        let (asm, input) = sol_log_data_program(&empty);
+        let (result, log) = run_assembled(asm, input.clone(), 11_000);
         assert!(
-            matches!(result, solana_sbpf::error::ProgramResult::Err(_)),
-            "{result:?}"
+            matches!(result, solana_sbpf::error::ProgramResult::Ok(_)),
+            "11 000 units pay for it: {result:?}"
         );
+        assert_eq!(log, [format!("sol_log_data({})", " ".repeat(99))]);
+        let (result, log) = run_assembled(asm, input, 5_000);
+        assert!(budget_exceeded(&result), "5 000 units do not: {result:?}");
         assert!(log.is_empty(), "nothing is logged: {log:?}");
     }
 }
