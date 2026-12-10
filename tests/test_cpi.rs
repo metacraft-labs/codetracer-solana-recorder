@@ -165,6 +165,37 @@ fn test_cpi_nested_calls() {
     assert!(!detector.is_in_cpi());
 }
 
+/// A CPI into a program with no registered range: the target is known only
+/// by the PC it was entered at, so staying on that PC stays in the same
+/// call, and leaving it for the caller's range returns from it.
+#[test]
+fn test_cpi_into_an_unregistered_program() {
+    let mut detector = CpiDetector::new(0..100);
+
+    assert_eq!(
+        detector.process_snapshot(&snap_with_pc(500)),
+        CpiEvent::CpiCall { target_pc: 500 }
+    );
+    assert_eq!(detector.call_depth(), 1);
+    assert_eq!(detector.current_program(), "unknown_at_500");
+
+    // The same PC again is not a second, nested call.
+    assert_eq!(
+        detector.process_snapshot(&snap_with_pc(500)),
+        CpiEvent::SameProgram
+    );
+    assert_eq!(detector.call_depth(), 1);
+    assert_eq!(detector.current_program(), "unknown_at_500");
+
+    // Back in the primary program, the call returns.
+    assert_eq!(
+        detector.process_snapshot(&snap_with_pc(7)),
+        CpiEvent::CpiReturn { return_pc: 7 }
+    );
+    assert_eq!(detector.call_depth(), 0);
+    assert_eq!(detector.current_program(), "primary");
+}
+
 // ---------------------------------------------------------------------------
 // Program registry tests
 // ---------------------------------------------------------------------------
