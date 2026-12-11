@@ -10,14 +10,25 @@ build:
 build-release:
   cargo build --release --locked
 
+# Before `direnv exec` loads the Nim sibling's environment, the check
+# recomputes what prepare-ci's authorization bound (the sibling's .env, the
+# flake-overrides plugin and the sibling checkouts substituted for its flake
+# inputs) and refuses, naming each input that changed since.
+#
+# Build ct-print in the Nim sibling's authorized environment.
 build-decoder:
+  "${SOLANA_CI_PYTHON:-python3}" scripts/allow-declared-nim-env.py --check
   cd ../codetracer-trace-format-nim && direnv exec . just build-ct-print
 
-test: build-decoder
+test: test-scripts build-decoder
   cargo test --locked
   bash tests/verify-cli-convention-no-silent-skip.sh
 
 t: test
+
+# Unit tests of scripts/ (need the dev shell's SOLANA_CI_GIT, SOLANA_CI_DIRENV and just)
+test-scripts:
+  "${SOLANA_CI_PYTHON:-python3}" -B -m unittest discover -s tests -p 'test_*.py'
 
 test-rust:
   cargo test --locked

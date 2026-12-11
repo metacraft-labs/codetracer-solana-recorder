@@ -3,7 +3,26 @@
 
 Uses real Git objects/filesystem and the declared direnv executable. No mocks,
 source substitutions, global trust, compiler bypass or changed test commands.
+
+Besides the tracked `.envrc` bytes, the authorization binds every input that
+`.envrc` sources when direnv loads it:
+
+* the untracked `.env` that `dotenv_if_exists` loads (its bytes, or absence);
+* the flake-overrides plugin: the `../direnv-nix-flake-overrides` sibling
+  copy, or else each hash-pinned `source_url`, whose cached copy (which direnv
+  sources without hashing it again) must still match its pin;
+* each sibling checkout that `NIX_FLAKE_OVERRIDE_AUTO=1` substitutes for an
+  input of the Nim flake: its path, HEAD, index and tracked worktree bytes,
+  which is what Nix reads from the `git+file:` input the plugin passes.
+
+The binding is written beside direnv's own authorization record, as
+`<direnv data dir>/sourced-binding/<allow hash>.json`. `--check`, which
+build-decoder runs immediately before its `direnv exec`, recomputes it and
+refuses, naming each input that differs. With no binding beside the
+authorization, this script did not authorize that `.envrc` and `--check`
+leaves the decision to direnv.
 """
+import base64
 import hashlib
 import json
 import os
@@ -11,10 +30,32 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import tomllib
 
+if sys.argv[1:] not in ([], ["--check"]):
+    raise SystemExit("usage: allow-declared-nim-env.py [--check]")
+check = sys.argv[1:] == ["--check"]
 root = Path(__file__).resolve().parent.parent
 sdk = root.parent / "codetracer-trace-format-nim"
+envrc = sdk / ".envrc"
+plugin_copy = sdk.parent / "direnv-nix-flake-overrides" / "plugin" / "flake-overrides.bash"
+def direnv_dir(variable, fallback):
+    # direnv's own lookup (xdg.DataDir, xdg.CacheDir).
+    base = os.environ.get(variable) or (os.environ.get("HOME") and os.path.join(os.environ["HOME"], fallback))
+    if not base:
+        raise RuntimeError(f"neither {variable} nor HOME locates direnv's {fallback} directory")
+    return Path(base) / "direnv"
+def authorization():
+    # direnv names the authorization of an .envrc after its absolute path and bytes.
+    name = hashlib.sha256(os.fsencode(envrc) + b"\n" + envrc.read_bytes()).hexdigest()
+    data = direnv_dir("XDG_DATA_HOME", ".local/share")
+    return data / "allow" / name, data / "sourced-binding" / (name + ".json")
+if check:
+    binding_file = authorization()[1] if envrc.is_file() else None
+    if binding_file is None or not binding_file.is_file():
+        print(f"no scoped authorization binding for {envrc}; direnv's own authorization decides", file=sys.stderr)
+        sys.exit()
 if sdk.is_symlink() or not sdk.is_dir() or (sdk / ".git").is_symlink() or not (sdk / ".git").is_dir():
     raise RuntimeError("declared Nim CI sibling must be a direct primary checkout")
 def identity(path):
@@ -108,7 +149,6 @@ def snapshot():
         if actual_oid != oid:
             raise RuntimeError("tracked Nim source bytes differ from declared Git object")
         actual[os.fsdecode(name)] = {"mode": stat.S_IMODE(info.st_mode), "kind": mode.decode(), "sha256": hashlib.sha256(data).hexdigest()}
-    envrc = sdk / ".envrc"
     if envrc.is_symlink() or not envrc.is_file() or ".envrc" not in actual:
         raise RuntimeError("declared Nim environment is not a tracked regular file")
     return actual
@@ -123,10 +163,145 @@ def authority_guard():
         actual = (str(resolved), file_binding(resolved), os.readlink(tool) if tool.is_symlink() else None)
         if actual != binding:
             raise RuntimeError("declared metadata/trust executable principal changed")
-before = snapshot()
+def loaded(path):
+    # What `source` and `dotenv` read: the bytes behind the path, if it is a file.
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+def flake_overrides_plugin():
+    pins = [list(pin) for pin in re.findall(r'source_url\s+"([^"]+)"[\s\\]+"([^"]+)"', envrc.read_text())]
+    for url, pin in pins:
+        # `direnv fetchurl` keeps a verified download under its hex digest.
+        algorithm, _, digest = pin.replace("_", "/").partition("-")
+        if algorithm not in ("sha256", "sha384", "sha512"):
+            raise RuntimeError(f"declared Nim environment pins {url} with an unsupported hash {pin}")
+        expected = base64.b64decode(digest, validate=True)
+        cached = direnv_dir("XDG_CACHE_HOME", ".cache") / "cas" / expected.hex()
+        if cached.exists() and hashlib.new(algorithm, cached.read_bytes()).digest() != expected:
+            raise RuntimeError(f"cached copy of {url} differs from its pinned {pin}: {cached}")
+    return {"sibling copy": loaded(plugin_copy), "source_url pins": pins}
+def override_settings(dotenv):
+    # The plugin reads NIX_FLAKE_OVERRIDE_* after `dotenv_if_exists` applied the
+    # .env over the inherited environment; the .env is parsed by direnv itself.
+    settings = {key: value for key, value in os.environ.items() if key.startswith("NIX_FLAKE_OVERRIDE_")}
+    if dotenv.is_file():
+        try:
+            parsed = json.loads(subprocess.check_output([str(direnv), "dotenv", "json", str(dotenv)], cwd=sdk))
+        except (subprocess.CalledProcessError, ValueError) as error:
+            raise RuntimeError(f"cannot parse the .env the declared Nim environment loads: {dotenv}") from error
+        settings.update((key, value) for key, value in parsed.items() if key.startswith("NIX_FLAKE_OVERRIDE_"))
+    for name in ("NIX_FLAKE_OVERRIDE_INPUTS", "NIX_FLAKE_OVERRIDE_SIBLINGS", "NIX_FLAKE_OVERRIDE_FLAKES"):
+        if settings.get(name):
+            raise RuntimeError(f"{name} overrides declared Nim flake inputs with sources this authorization cannot bind")
+    return settings
+def substituted_sibling(name, directory):
+    # The plugin passes a work tree root with a commit as git+file:, and any
+    # other directory as path:, which would copy files Git does not track.
+    def sibling_git(*args):
+        return subprocess.check_output([str(git), "-C", str(directory), *args], env=env)
+    try:
+        top = Path(os.path.realpath(os.fsdecode(sibling_git("rev-parse", "--show-toplevel").strip())))
+        head = sibling_git("rev-parse", "--verify", "--quiet", "HEAD").decode().strip()
+    except subprocess.CalledProcessError:
+        top = None
+    if top != directory:
+        raise RuntimeError(f"substituted sibling {name} is not a Git checkout root with a commit: {directory}")
+    tracked = {}
+    for row in sibling_git("ls-files", "--stage", "-z").split(b"\0"):
+        if not row:
+            continue
+        meta, path = row.split(b"\t", 1)
+        mode, oid, stage = meta.decode().split()
+        if mode == "160000":
+            raise RuntimeError(f"substituted sibling {name} has submodules, which this authorization does not bind: {directory}")
+        file = directory / os.fsdecode(path)
+        try:
+            info = file.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            content = None
+        else:
+            if stat.S_ISLNK(info.st_mode):
+                content = "link " + os.readlink(file)
+            elif stat.S_ISREG(info.st_mode):
+                content = ("exec " if info.st_mode & 0o111 else "file ") + hashlib.sha256(file.read_bytes()).hexdigest()
+            else:
+                content = "other"
+        tracked[os.fsdecode(path)] = [mode, oid, stage, content]
+    return {"path": str(directory), "HEAD": head, "tracked": tracked}
+def substituted_siblings(settings):
+    # The plugin's NIX_FLAKE_OVERRIDE_AUTO pass: each input of the flake's lock
+    # is tried as a sibling of its name, then with each strip suffix removed;
+    # the first that is a directory is substituted when it holds a flake.nix
+    # and NIX_FLAKE_OVERRIDE_EXCLUDE does not name the input.
+    lock = json.loads((sdk / "flake.lock").read_bytes())
+    exported = re.search(r"^export NIX_FLAKE_OVERRIDE_AUTO_STRIP_SUFFIXES=(\S*)$", envrc.read_text(), re.M)
+    suffixes = exported.group(1).strip("'\"") if exported else settings.get("NIX_FLAKE_OVERRIDE_AUTO_STRIP_SUFFIXES", "")
+    suffixes = [suffix for suffix in re.split(r"[, ]+", suffixes) if suffix]
+    excluded = set(re.split(r"[,\s]+", settings.get("NIX_FLAKE_OVERRIDE_EXCLUDE", "")))
+    siblings = Path(os.path.realpath(sdk / (settings.get("NIX_FLAKE_OVERRIDE_SIBLINGS_ROOT") or "..")))
+    bound = {}
+    for name in sorted(lock["nodes"][lock["root"]].get("inputs", {})):
+        candidates = [name] + [name[: -len(suffix)] for suffix in suffixes if name.endswith(suffix) and name != suffix]
+        directory = next((siblings / candidate for candidate in candidates if (siblings / candidate).is_dir()), None)
+        if directory is None or name in excluded or not (directory / "flake.nix").is_file():
+            bound[name] = None
+        else:
+            bound[name] = substituted_sibling(name, Path(os.path.realpath(directory)))
+    return bound
+def binding():
+    tracked = snapshot()
+    dotenv = sdk / ".env"
+    if dotenv.is_dir():
+        dotenv = dotenv / ".env"  # what `dotenv_if_exists .env` loads from a directory
+    settings = override_settings(dotenv)
+    return tracked, {
+        "declared revision": revision,
+        "tracked source": hashlib.sha256(json.dumps(tracked, sort_keys=True).encode()).hexdigest(),
+        ".env": {"path": str(dotenv), "sha256": loaded(dotenv)},
+        "flake-overrides plugin": flake_overrides_plugin(),
+        "sibling": substituted_siblings(settings),
+    }
+def changed_inputs(bound, now):
+    changed = []
+    for key in sorted(set(bound) | set(now)):
+        was, current = bound.get(key), now.get(key)
+        if was == current:
+            continue
+        if key != "sibling" or not isinstance(was, dict) or not isinstance(current, dict):
+            changed.append(key)
+            continue
+        for name in sorted(set(was) | set(current)):
+            a, b = was.get(name), current.get(name)
+            if a == b:
+                continue
+            if a is None or b is None:
+                detail = ["substituted now" if a is None else "no longer substituted"]
+            else:
+                files = sorted(f for f in set(a["tracked"]) | set(b["tracked"]) if a["tracked"].get(f) != b["tracked"].get(f))
+                detail = [field for field in ("path", "HEAD") if a[field] != b[field]] + [f"tracked {f}" for f in files[:3]] + ["..."] * (len(files) > 3)
+            changed.append(f"sibling {name} ({', '.join(detail)})")
+    return changed
+def substituted(bound):
+    return sorted(name for name, sibling in bound["sibling"].items() if sibling)
+tracked, before = binding()
 authority_guard()
+if check:
+    bound = json.loads(binding_file.read_text())
+    changed = changed_inputs(bound, before)
+    if changed:
+        raise RuntimeError("declared Nim environment input differs from its authorization: " + "; ".join(changed) + " (re-run scripts/allow-declared-nim-env.py to authorize the current inputs)")
+    print(json.dumps({"declaredRevision": revision, "verifiedBinding": str(binding_file), "substitutedSiblings": substituted(before)}))
+    sys.exit()
+# The binding is in place before direnv records the authorization, so the
+# authorization never exists without it.
+allow_record, binding_file = authorization()
+binding_file.parent.mkdir(parents=True, exist_ok=True)
+staged = binding_file.with_name(f".{binding_file.name}.{os.getpid()}")
+staged.write_text(json.dumps(before, indent=1, sort_keys=True) + "\n")
+os.replace(staged, binding_file)
 subprocess.run([str(direnv), "allow", str(sdk)], check=True, cwd=sdk)
 authority_guard()
-if read("rev-parse", "HEAD").decode().strip() != revision or snapshot() != before:
-    raise RuntimeError("Nim declared source changed during scoped authorization")
-print(json.dumps({"declaredRevision": revision, "trackedSourceCount": len(before), "envrcSHA": before[".envrc"]["sha256"], "sourceGuard": True, "completeTrackedSourceSHA": hashlib.sha256(json.dumps(before, sort_keys=True).encode()).hexdigest(), "authorizedOnly": str(sdk)}))
+if not allow_record.is_file() or allow_record.read_text().strip() != str(envrc):
+    raise RuntimeError(f"direnv's authorization of {envrc} is not at {allow_record}, beside its binding")
+after = binding()[1]
+if read("rev-parse", "HEAD").decode().strip() != revision or after != before:
+    raise RuntimeError("Nim declared source changed during scoped authorization: " + ("; ".join(changed_inputs(before, after)) or "HEAD"))
+print(json.dumps({"declaredRevision": revision, "trackedSourceCount": len(tracked), "envrcSHA": tracked[".envrc"]["sha256"], "sourceGuard": True, "completeTrackedSourceSHA": before["tracked source"], "authorizedOnly": str(sdk), "sourcedBinding": str(binding_file), "dotenvSHA": before[".env"]["sha256"], "substitutedSiblings": substituted(before)}))
