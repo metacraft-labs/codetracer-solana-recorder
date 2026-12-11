@@ -20,7 +20,11 @@ the script and the Justfile, and runs them with the declared git and direnv:
   `direnv exec`, so build-ct-print never runs);
 * with the plugin taken from `source_url`, a sibling copy that appears, or a
   cached copy that no longer matches its pin, is refused;
-* a sibling that the auto-override pass does not substitute may change;
+* a sibling that the auto-override pass does not substitute may change, and
+  one it substitutes must be an unmodified checkout of its repro.lock
+  revision when it is authorized;
+* with no binding, build-decoder leaves the decision to direnv, except in CI
+  (`CI` set), where it refuses;
 * a `.env` that sets a variable, or is not a regular file, is refused at
   authorization (its variables can redirect what the plugin substitutes),
   and one that sets nothing is bound by its bytes;
@@ -80,7 +84,7 @@ class Workspace:
 
     def __init__(self, base, *, sibling_plugin):
         self.git_tool = prerequisite("SOLANA_CI_GIT")
-        prerequisite("SOLANA_CI_DIRENV")
+        self.direnv_tool = prerequisite("SOLANA_CI_DIRENV")
         self.python = os.environ.get("SOLANA_CI_PYTHON") or sys.executable
         workspace = base / "workspace"
         self.home = base / "home"
@@ -93,7 +97,7 @@ class Workspace:
         self.env = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith(("DIRENV_", "NIX_FLAKE_OVERRIDE_", "XDG_", "GIT_"))
+            if not key.startswith(("DIRENV_", "NIX_FLAKE_OVERRIDE_", "XDG_", "GIT_")) and key != "CI"
         }
         self.env.update(
             HOME=str(self.home),
@@ -150,18 +154,26 @@ class Workspace:
         # it; nim-results has none, so that pass leaves it alone.
         self.write(self.stew / "flake.nix", "{ outputs = _: { }; }\n")
         self.write(self.stew / "stew.nim", "proc stew*() = discard\n")
-        self.commit(self.stew)
+        self.stew_revision = self.commit(self.stew)
         self.write(self.results / "results.nim", "proc results*() = discard\n")
         self.commit(self.results)
 
         self.script.parent.mkdir(parents=True)
         shutil.copy2(SCRIPT, self.script)
         shutil.copy2(JUSTFILE, self.root / "Justfile")
+        self.revision = revision
+        self.lock(nim_stew=self.stew_revision)
+
+    def lock(self, *, nim_stew):
+        deps = [("codetracer-trace-format-nim", self.revision)] + [("nim-stew", nim_stew)] * bool(nim_stew)
         self.write(
             self.root / "repro.lock",
-            'schema = "reprobuild.solved-graph-lock.v3"\n\n[lock]\n'
-            f'deps = [{{ name = "codetracer-trace-format-nim", coord_kind = "vcs", '
-            f'revision = "{revision}", integrity = "git-sha1:{revision}" }}]\n',
+            'schema = "reprobuild.solved-graph-lock.v3"\n\n[lock]\ndeps = ['
+            + ", ".join(
+                f'{{ name = "{name}", coord_kind = "vcs", revision = "{rev}", integrity = "git-sha1:{rev}" }}'
+                for name, rev in deps
+            )
+            + "]\n",
         )
 
     @staticmethod
@@ -365,9 +377,8 @@ class ScopedNimAuthorizationBindsSourcedInputs(unittest.TestCase):
         # replaced comes back, here the root the plugin finds siblings under.
         ws = self.workspace()
         alternate = ws.stew.parent.parent / "alternate"
-        ws.write(alternate / "nim-stew" / "flake.nix", "{ outputs = _: { }; }\n")
-        ws.write(alternate / "nim-stew" / "stew.nim", "proc stew*() = discard\n")
-        ws.commit(alternate / "nim-stew")
+        alternate.mkdir()
+        ws.git(alternate, "clone", "-q", str(ws.stew), "nim-stew")  # also at its locked revision
         loaded = {"NIX_FLAKE_OVERRIDE_INPUTS": "nim-stew=path:/nonexistent", "NIX_FLAKE_OVERRIDE_SIBLINGS_ROOT": ""}
         diff = {"p": {"NIX_FLAKE_OVERRIDE_SIBLINGS_ROOT": str(alternate)}, "n": loaded}
         ws.env.update(loaded, DIRENV_DIFF=base64.urlsafe_b64encode(zlib.compress(json.dumps(diff).encode())).decode())
@@ -377,6 +388,43 @@ class ScopedNimAuthorizationBindsSourcedInputs(unittest.TestCase):
         (ws.sdk / BUILT).unlink()
         ws.write(alternate / "nim-stew" / "stew.nim", 'proc stew*() = echo "changed"\n')
         self.assert_refused_before_exec(ws, "sibling nim-stew", "stew.nim")
+
+    def test_substituted_sibling_must_be_its_locked_revision_unmodified(self):
+        for name, change, detail in (
+            (
+                "committed change",
+                lambda ws: (ws.change_stew(), ws.git(ws.stew, "commit", "-qam", "moved")),
+                "its repro.lock revision",
+            ),
+            ("modified worktree", Workspace.change_stew, "its repro.lock revision"),
+            (
+                "staged change",
+                lambda ws: (ws.change_stew(), ws.git(ws.stew, "add", "stew.nim")),
+                "its repro.lock revision",
+            ),
+            ("not in repro.lock", lambda ws: ws.lock(nim_stew=None), "a revision repro.lock pins"),
+        ):
+            with self.subTest(name):
+                ws = self.workspace()
+                change(ws)
+                result = ws.authorize()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("substituted sibling nim-stew", result.stderr)
+                self.assertIn(detail, result.stderr)
+                self.assertEqual(list(ws.home.glob("data/direnv/*/*")), [], "nothing is authorized or bound")
+
+    def test_without_a_binding_check_leaves_direnv_to_decide_except_in_ci(self):
+        ws = self.workspace()
+        # Allowed by hand, not by the scoped authorization: no binding exists.
+        allowed = ws.run(ws.direnv_tool, "allow", str(ws.sdk))
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assert_builds(ws)
+        (ws.sdk / BUILT).unlink()
+        ws.env["CI"] = "true"
+        result = ws.build_decoder()
+        self.assertNotEqual(result.returncode, 0, "build-decoder ran in CI without a scoped authorization")
+        self.assertIn("which CI requires", result.stderr)
+        self.assertFalse((ws.sdk / BUILT).exists(), "direnv exec ran build-ct-print despite the refusal")
 
 
 if __name__ == "__main__":

@@ -15,18 +15,24 @@ Besides the tracked `.envrc` bytes, the authorization binds every input that
   copy, or else each hash-pinned `source_url`, whose cached copy (which direnv
   sources without hashing it again) must still match its pin;
 * each sibling checkout that `NIX_FLAKE_OVERRIDE_AUTO=1` can substitute for
-  an input of the Nim flake: its path, HEAD, index and tracked worktree bytes,
-  which is what Nix reads from the `git+file:` input the plugin passes. The
-  plugin's settings are taken from the environment `direnv exec` gives the
-  `.envrc`, and NIX_FLAKE_OVERRIDE_EXCLUDE is not applied: a sibling it
-  excludes is bound all the same.
+  an input of the Nim flake, which must be an unmodified checkout of the
+  revision repro.lock pins for it: its path, HEAD, index and tracked worktree
+  bytes, which is what Nix reads from the `git+file:` input the plugin
+  passes. The plugin's settings are taken from the environment `direnv exec`
+  gives the `.envrc`, and NIX_FLAKE_OVERRIDE_EXCLUDE is not applied: a
+  sibling it excludes is bound all the same.
 
 The binding is written beside direnv's own authorization record, as
 `<direnv data dir>/sourced-binding/<allow hash>.json`. `--check`, which
 build-decoder runs immediately before its `direnv exec`, recomputes it and
 refuses, naming each input that differs. With no binding beside the
-authorization, this script did not authorize that `.envrc` and `--check`
-leaves the decision to direnv.
+authorization, this script did not authorize that `.envrc`: in CI (`CI` set)
+`--check` refuses, and elsewhere it leaves the decision to direnv.
+
+To authorize changed inputs, re-run this script (CI runs it in `just
+prepare-ci`). A manual `direnv allow` does not replace the binding: changed
+inputs stay refused until this script authorizes them, or until the binding
+file is deliberately removed.
 """
 import base64
 import hashlib
@@ -60,6 +66,8 @@ def authorization():
 if check:
     binding_file = authorization()[1] if envrc.is_file() else None
     if binding_file is None or not binding_file.is_file():
+        if os.environ.get("CI", "").strip().lower() not in ("", "0", "false"):
+            raise RuntimeError(f"no scoped authorization binding for {envrc}, which CI requires: run scripts/allow-declared-nim-env.py (just prepare-ci) first")
         print(f"no scoped authorization binding for {envrc}; direnv's own authorization decides", file=sys.stderr)
         sys.exit()
     print(f"checking the inputs {binding_file} binds before direnv exec loads {envrc}", file=sys.stderr)
@@ -226,9 +234,18 @@ def override_settings():
         if settings.get(name):
             raise RuntimeError(f"{name} overrides declared Nim flake inputs with sources this authorization cannot bind")
     return settings
+def git_blob(data):
+    return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+def locked_revision(checkout):
+    # repro.lock pins a sibling checkout by its name, as it pins the Nim one.
+    entries = [d for d in lock["lock"]["deps"] if d["name"] == checkout]
+    if len(entries) == 1 and re.fullmatch("[0-9a-f]{40}", entries[0].get("revision", "")) and entries[0].get("integrity") == "git-sha1:" + entries[0]["revision"]:
+        return entries[0]["revision"]
+    return None
 def substituted_sibling(name, directory):
     # The plugin passes a work tree root with a commit as git+file:, and any
     # other directory as path:, which would copy files Git does not track.
+    # "pristine": HEAD, index and tracked worktree are the locked revision.
     def sibling_git(*args):
         return subprocess.check_output([str(git), "-C", str(directory), *args], env=env)
     try:
@@ -238,7 +255,8 @@ def substituted_sibling(name, directory):
         top = None
     if top != directory:
         raise RuntimeError(f"substituted sibling {name} is not a Git checkout root with a commit: {directory}")
-    tracked = {}
+    locked = locked_revision(directory.name)
+    tracked, pristine = {}, head == locked
     for row in sibling_git("ls-files", "--stage", "-z").split(b"\0"):
         if not row:
             continue
@@ -247,19 +265,31 @@ def substituted_sibling(name, directory):
         if mode == "160000":
             raise RuntimeError(f"substituted sibling {name} has submodules, which this authorization does not bind: {directory}")
         file = directory / os.fsdecode(path)
+        data, kind = None, None
         try:
             info = file.lstat()
         except (FileNotFoundError, NotADirectoryError):
             content = None
         else:
             if stat.S_ISLNK(info.st_mode):
+                data, kind = os.fsencode(os.readlink(file)), "120000"
                 content = "link " + os.readlink(file)
             elif stat.S_ISREG(info.st_mode):
-                content = ("exec " if info.st_mode & 0o111 else "file ") + hashlib.sha256(file.read_bytes()).hexdigest()
+                data, kind = file.read_bytes(), "100755" if info.st_mode & 0o111 else "100644"
+                content = ("exec " if info.st_mode & 0o111 else "file ") + hashlib.sha256(data).hexdigest()
             else:
                 content = "other"
+        pristine = pristine and stage == "0" and kind == mode and git_blob(data) == oid
         tracked[os.fsdecode(path)] = [mode, oid, stage, content]
-    return {"path": str(directory), "HEAD": head, "tracked": tracked}
+    if pristine:
+        tree = {}
+        for row in sibling_git("ls-tree", "-r", "-z", locked).split(b"\0"):
+            if row:
+                meta, path = row.split(b"\t", 1)
+                mode, _, oid = meta.decode().split()
+                tree[os.fsdecode(path)] = [mode, oid]
+        pristine = tree == {path: entry[:2] for path, entry in tracked.items()}
+    return {"path": str(directory), "HEAD": head, "locked revision": locked, "pristine": pristine, "tracked": tracked}
 def substituted_siblings(settings):
     # The plugin's NIX_FLAKE_OVERRIDE_AUTO pass: each input of the flake's lock
     # is tried as a sibling of its name, then with each strip suffix removed;
@@ -306,7 +336,7 @@ def changed_inputs(bound, now):
                 detail = ["substituted now" if a is None else "no longer substituted"]
             else:
                 files = sorted(f for f in set(a["tracked"]) | set(b["tracked"]) if a["tracked"].get(f) != b["tracked"].get(f))
-                detail = [field for field in ("path", "HEAD") if a[field] != b[field]] + [f"tracked {f}" for f in files[:3]] + ["..."] * (len(files) > 3)
+                detail = [field for field in ("path", "HEAD", "locked revision") if a.get(field) != b.get(field)] + [f"tracked {f}" for f in files[:3]] + ["..."] * (len(files) > 3)
             changed.append(f"sibling {name} ({', '.join(detail)})")
     return changed
 def substituted(bound):
@@ -323,6 +353,9 @@ if check:
 dotenv = before[".env"]
 if dotenv["kind"] not in ("absent", "file") or dotenv["sets"]:
     raise RuntimeError(f"declared Nim environment's {dotenv['path']} " + (f"sets {', '.join(dotenv['sets'])}" if dotenv["sets"] else f"is {dotenv['kind']}") + "; this authorization accepts only an absent .env or one that sets nothing, as its variables can redirect what the .envrc sources")
+for name, sibling in before["sibling"].items():
+    if sibling and not sibling["pristine"]:
+        raise RuntimeError(f"substituted sibling {name} at {sibling['path']} is not an unmodified checkout of " + (f"its repro.lock revision {sibling['locked revision']}" if sibling["locked revision"] else "a revision repro.lock pins for it"))
 # The binding is in place before direnv records the authorization, so the
 # authorization never exists without it.
 allow_record, binding_file = authorization()
