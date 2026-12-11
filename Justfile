@@ -22,18 +22,30 @@ build-decoder:
   "${SOLANA_CI_PYTHON:-python3}" scripts/allow-declared-nim-env.py --check
   cd ../codetracer-trace-format-nim && direnv exec . just build-ct-print
 
-test: test-scripts build-decoder
+test: _test-solana-ci-scripts-where-supported build-decoder
   cargo test --locked
   bash tests/verify-cli-convention-no-silent-skip.sh
 
 t: test
 
-# test and prepare-ci run these; they need the dev shell's SOLANA_CI_GIT and
-# SOLANA_CI_DIRENV as immutable store files, and just.
+# prepare-ci always runs these, and `just test` runs them where they can run:
+# they need the dev shell's SOLANA_CI_GIT and SOLANA_CI_DIRENV as immutable
+# Nix store files (a multi-user install, as in CI), and just.
 #
-# Unit tests of scripts/
-test-scripts:
+# Unit tests of the Solana CI scripts in scripts/
+test-solana-ci-scripts:
   "${SOLANA_CI_PYTHON:-python3}" -B -m unittest discover -s tests -p 'test_*.py'
+
+# Runs test-solana-ci-scripts if this machine's git and direnv pass the
+# script's immutable-store rule; otherwise says, loudly, that it did not run.
+_test-solana-ci-scripts-where-supported:
+  #!/usr/bin/env bash
+  set -uo pipefail
+  if reason=$("${SOLANA_CI_PYTHON:-python3}" scripts/allow-declared-nim-env.py --declared-tools 2>&1 >/dev/null); then
+    exec {{just_executable()}} test-solana-ci-scripts
+  fi
+  echo "NOT RUN: test-solana-ci-scripts: ${reason##*$'\n'}" >&2
+  echo "NOT RUN: they need SOLANA_CI_GIT and SOLANA_CI_DIRENV as immutable Nix store files, which a single-user Nix install does not provide; CI runs them in prepare-ci" >&2
 
 test-rust:
   cargo test --locked
@@ -61,9 +73,12 @@ fmt: format
 # codetracer_trace_writer_nim crate's build script compiles and links it, with
 # the flags the library requires (one process heap, --threads:off). An archive
 # built here would not be the one linked, and its flags could only drift.
-prepare-ci: test-scripts
+prepare-ci: test-solana-ci-scripts
   #!/usr/bin/env bash
   set -euo pipefail
+  # Later steps of this job: build-decoder's check refuses to run without the
+  # scoped authorization made below.
+  echo "SOLANA_CI_REQUIRE_NIM_ENV_BINDING=1" >> "${GITHUB_ENV:?prepare-ci runs in GitHub Actions, which provides GITHUB_ENV}"
   "$SOLANA_CI_PYTHON" scripts/allow-declared-nim-env.py
   (
     cd "${GITHUB_WORKSPACE}/../codetracer-trace-format-nim"

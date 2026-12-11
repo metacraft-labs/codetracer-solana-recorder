@@ -23,8 +23,11 @@ the script and the Justfile, and runs them with the declared git and direnv:
 * a sibling that the auto-override pass does not substitute may change, and
   one it substitutes must be an unmodified checkout of its repro.lock
   revision when it is authorized;
-* with no binding, build-decoder leaves the decision to direnv, except in CI
-  (`CI` set), where it refuses;
+* with no binding, build-decoder leaves the decision to direnv, except in a
+  CI job, which it tells by prepare-ci's SOLANA_CI_REQUIRE_NIM_ENV_BINDING,
+  then GITHUB_ACTIONS=true, and refuses when only CI is set;
+* where git and direnv are not immutable store files, `just test` says
+  NOT RUN for these tests instead of passing silently;
 * a `.env` that sets a variable, or is not a regular file, is refused at
   authorization (its variables can redirect what the plugin substitutes),
   and one that sets nothing is bound by its bytes;
@@ -61,6 +64,8 @@ SCRIPT = REPO / "scripts" / "allow-declared-nim-env.py"
 JUSTFILE = REPO / "Justfile"
 PLUGIN_URL = "https://flake-overrides.invalid/plugin"
 BUILT = "ct-print.built"
+# What `--check` reads to tell a CI job, in that order.
+CI_SIGNALS = ("SOLANA_CI_REQUIRE_NIM_ENV_BINDING", "GITHUB_ACTIONS", "CI")
 
 
 def prerequisite(variable):
@@ -97,7 +102,7 @@ class Workspace:
         self.env = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith(("DIRENV_", "NIX_FLAKE_OVERRIDE_", "XDG_", "GIT_")) and key != "CI"
+            if not key.startswith(("DIRENV_", "NIX_FLAKE_OVERRIDE_", "XDG_", "GIT_")) and key not in CI_SIGNALS
         }
         self.env.update(
             HOME=str(self.home),
@@ -210,8 +215,8 @@ class Workspace:
         self.git(checkout, "commit", "-q", "-m", "fixture")
         return self.git(checkout, "rev-parse", "HEAD")
 
-    def run(self, *command):
-        return subprocess.run(command, cwd=self.root, env=self.env, capture_output=True, text=True, timeout=300)
+    def run(self, *command, env=None):
+        return subprocess.run(command, cwd=self.root, env=env or self.env, capture_output=True, text=True, timeout=300)
 
     def authorize(self):
         return self.run(self.python, str(self.script))
@@ -420,11 +425,28 @@ class ScopedNimAuthorizationBindsSourcedInputs(unittest.TestCase):
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
         self.assert_builds(ws)
         (ws.sdk / BUILT).unlink()
-        ws.env["CI"] = "true"
-        result = ws.build_decoder()
-        self.assertNotEqual(result.returncode, 0, "build-decoder ran in CI without a scoped authorization")
-        self.assertIn("which CI requires", result.stderr)
-        self.assertFalse((ws.sdk / BUILT).exists(), "direnv exec ran build-ct-print despite the refusal")
+        for variable, value, reason in (
+            ("SOLANA_CI_REQUIRE_NIM_ENV_BINDING", "1", "just prepare-ci required one"),
+            ("GITHUB_ACTIONS", "true", "this is a GitHub Actions job"),
+            ("CI", "true", "CI is set but neither SOLANA_CI_REQUIRE_NIM_ENV_BINDING"),
+        ):
+            with self.subTest(variable):
+                result = ws.run(on_path("just"), "build-decoder", env=ws.env | {variable: value})
+                self.assertNotEqual(result.returncode, 0, f"build-decoder ran with {variable} and no binding")
+                self.assertIn("no scoped authorization binding", result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse((ws.sdk / BUILT).exists(), "direnv exec ran build-ct-print despite the refusal")
+
+    def test_just_test_reports_script_tests_not_run_where_tools_are_not_store_files(self):
+        ws = self.workspace()
+        mutable_git = ws.home / "git"
+        shutil.copy2(ws.git_tool, mutable_git)
+        result = ws.run(
+            on_path("just"), "_test-solana-ci-scripts-where-supported", env=ws.env | {"SOLANA_CI_GIT": str(mutable_git)}
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("NOT RUN: test-solana-ci-scripts", result.stderr)
+        self.assertIn(str(mutable_git), result.stderr)
 
 
 if __name__ == "__main__":

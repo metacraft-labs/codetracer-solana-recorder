@@ -26,8 +26,11 @@ The binding is written beside direnv's own authorization record, as
 `<direnv data dir>/sourced-binding/<allow hash>.json`. `--check`, which
 build-decoder runs immediately before its `direnv exec`, recomputes it and
 refuses, naming each input that differs. With no binding beside the
-authorization, this script did not authorize that `.envrc`: in CI (`CI` set)
-`--check` refuses, and elsewhere it leaves the decision to direnv.
+authorization, this script did not authorize that `.envrc`. `--check` then
+refuses when `just prepare-ci` set SOLANA_CI_REQUIRE_NIM_ENV_BINDING, in a
+GitHub Actions job, or when only CI is set; elsewhere it leaves the decision
+to direnv. `--declared-tools` only checks that SOLANA_CI_GIT and
+SOLANA_CI_DIRENV are immutable Nix store files, as this script requires.
 
 To authorize changed inputs, re-run this script (CI runs it in `just
 prepare-ci`). A manual `direnv allow` does not replace the binding: changed
@@ -45,8 +48,8 @@ import subprocess
 import sys
 import zlib
 
-if sys.argv[1:] not in ([], ["--check"]):
-    raise SystemExit("usage: allow-declared-nim-env.py [--check]")
+if sys.argv[1:] not in ([], ["--check"], ["--declared-tools"]):
+    raise SystemExit("usage: allow-declared-nim-env.py [--check | --declared-tools]")
 check = sys.argv[1:] == ["--check"]
 root = Path(__file__).resolve().parent.parent
 sdk = root.parent / "codetracer-trace-format-nim"
@@ -63,26 +66,11 @@ def authorization():
     name = hashlib.sha256(os.fsencode(envrc) + b"\n" + envrc.read_bytes()).hexdigest()
     data = direnv_dir("XDG_DATA_HOME", ".local/share")
     return data / "allow" / name, data / "sourced-binding" / (name + ".json")
-if check:
-    binding_file = authorization()[1] if envrc.is_file() else None
-    if binding_file is None or not binding_file.is_file():
-        if os.environ.get("CI", "").strip().lower() not in ("", "0", "false"):
-            raise RuntimeError(f"no scoped authorization binding for {envrc}, which CI requires: run scripts/allow-declared-nim-env.py (just prepare-ci) first")
-        print(f"no scoped authorization binding for {envrc}; direnv's own authorization decides", file=sys.stderr)
-        sys.exit()
-    print(f"checking the inputs {binding_file} binds before direnv exec loads {envrc}", file=sys.stderr)
-if sdk.is_symlink() or not sdk.is_dir() or (sdk / ".git").is_symlink() or not (sdk / ".git").is_dir():
-    raise RuntimeError("declared Nim CI sibling must be a direct primary checkout")
 def identity(path):
     info = path.lstat()
     return info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)
 def file_binding(path):
     return identity(path), hashlib.sha256(path.read_bytes()).hexdigest()
-source_bindings = {path: file_binding(path) for path in (root / "repro.lock", Path(__file__).resolve())}
-directory_bindings = {path: identity(path) for path in (sdk, sdk / ".git")}
-git = Path(os.environ["SOLANA_CI_GIT"])
-direnv = Path(os.environ["SOLANA_CI_DIRENV"])
-principals = {}
 def immutable_store_owner(resolved, info):
     # A host-native Nix store is owned by root. A CI container that shares the
     # host's store read-only through an unprivileged, idmapped mount cannot map
@@ -95,13 +83,43 @@ def immutable_store_owner(resolved, info):
     overflow = int(Path("/proc/sys/kernel/overflowuid").read_text())
     return (info.st_uid == overflow and info.st_uid != os.geteuid()
             and bool(os.statvfs(resolved).f_flag & os.ST_RDONLY))
-
-for tool in (git, direnv):
-    resolved = tool.resolve(strict=True)
-    info = resolved.stat()
-    if not str(resolved).startswith("/nix/store/") or not stat.S_ISREG(info.st_mode) or not immutable_store_owner(resolved, info) or info.st_mode & 0o222 or not info.st_mode & 0o111:
-        raise RuntimeError("CI metadata/trust tool differs from declared immutable package")
-    principals[tool] = (str(resolved), file_binding(resolved), os.readlink(tool) if tool.is_symlink() else None)
+def declared_tools(*tools):
+    principals = {}
+    for tool in tools:
+        resolved = tool.resolve(strict=True)
+        info = resolved.stat()
+        if not str(resolved).startswith("/nix/store/") or not stat.S_ISREG(info.st_mode) or not immutable_store_owner(resolved, info) or info.st_mode & 0o222 or not info.st_mode & 0o111:
+            raise RuntimeError(f"CI metadata/trust tool differs from declared immutable package: {tool}")
+        principals[tool] = (str(resolved), file_binding(resolved), os.readlink(tool) if tool.is_symlink() else None)
+    return principals
+if sys.argv[1:] == ["--declared-tools"]:
+    # Whether this machine's SOLANA_CI_GIT and SOLANA_CI_DIRENV pass the rule
+    # above, which the script's unit tests need (`just test` asks first).
+    declared_tools(*(Path(os.environ[name]) for name in ("SOLANA_CI_GIT", "SOLANA_CI_DIRENV")))
+    sys.exit()
+if check:
+    binding_file = authorization()[1] if envrc.is_file() else None
+    if binding_file is None or not binding_file.is_file():
+        if os.environ.get("SOLANA_CI_REQUIRE_NIM_ENV_BINDING"):
+            why = "just prepare-ci required one (SOLANA_CI_REQUIRE_NIM_ENV_BINDING is set)"
+        elif os.environ.get("GITHUB_ACTIONS") == "true":
+            why = "this is a GitHub Actions job (GITHUB_ACTIONS=true), which requires one"
+        elif os.environ.get("CI", "").strip().lower() not in ("", "0", "false"):
+            why = "CI is set but neither SOLANA_CI_REQUIRE_NIM_ENV_BINDING (from just prepare-ci) nor GITHUB_ACTIONS=true is, so this cannot be told from a CI job that skipped prepare-ci"
+        else:
+            why = None
+        if why:
+            raise RuntimeError(f"no scoped authorization binding for {envrc}, and {why}: run scripts/allow-declared-nim-env.py (just prepare-ci) first")
+        print(f"no scoped authorization binding for {envrc}; direnv's own authorization decides", file=sys.stderr)
+        sys.exit()
+    print(f"checking the inputs {binding_file} binds before direnv exec loads {envrc}", file=sys.stderr)
+if sdk.is_symlink() or not sdk.is_dir() or (sdk / ".git").is_symlink() or not (sdk / ".git").is_dir():
+    raise RuntimeError("declared Nim CI sibling must be a direct primary checkout")
+source_bindings = {path: file_binding(path) for path in (root / "repro.lock", Path(__file__).resolve())}
+directory_bindings = {path: identity(path) for path in (sdk, sdk / ".git")}
+git = Path(os.environ["SOLANA_CI_GIT"])
+direnv = Path(os.environ["SOLANA_CI_DIRENV"])
+principals = declared_tools(git, direnv)
 # Metadata reads need no network. Isolate them from inherited storage, config,
 # filters and Git template authority; preserve original env for real direnv.
 env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
