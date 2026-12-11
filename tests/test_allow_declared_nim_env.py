@@ -20,7 +20,13 @@ the script and the Justfile, and runs them with the declared git and direnv:
   `direnv exec`, so build-ct-print never runs);
 * with the plugin taken from `source_url`, a sibling copy that appears, or a
   cached copy that no longer matches its pin, is refused;
-* a sibling that the auto-override pass does not substitute may change.
+* a sibling that the auto-override pass does not substitute may change;
+* a `.env` that sets a variable, or is not a regular file, is refused at
+  authorization (its variables can redirect what the plugin substitutes),
+  and one that sets nothing is bound by its bytes;
+* NIX_FLAKE_OVERRIDE_EXCLUDE never unbinds a sibling, and the plugin's
+  settings are read as `direnv exec` gives them to the `.envrc`, with the
+  changes of an `.envrc` loaded in the calling shell (DIRENV_DIFF) reverted.
 
 Prerequisites (the repo's dev shell provides them): SOLANA_CI_GIT and
 SOLANA_CI_DIRENV naming the declared immutable git and direnv, and `just` and
@@ -44,6 +50,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import zlib
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "allow-declared-nim-env.py"
@@ -318,6 +325,58 @@ class ScopedNimAuthorizationBindsSourcedInputs(unittest.TestCase):
         self.assert_authorized(ws)
         ws.write(ws.results / "results.nim", 'proc results*() = echo "changed"\n')
         self.assert_builds(ws)
+
+    def test_dotenv_that_sets_a_variable_or_is_not_a_file_is_refused_at_authorization(self):
+        for name, dotenv, content, detail in (
+            # The plugin takes its project directory from DIRENV_DIR.
+            ("redirecting variable", ".env", "DIRENV_DIR=-/elsewhere/project\n", "sets DIRENV_DIR"),
+            ("override setting", ".env", "NIX_FLAKE_OVERRIDE_EXCLUDE=nim-stew\n", "sets NIX_FLAKE_OVERRIDE_EXCLUDE"),
+            ("directory", ".env/.env", "FIXTURE_FROM_DOTENV=1\n", "is not a regular file"),
+        ):
+            with self.subTest(name):
+                ws = self.workspace()
+                ws.write(ws.sdk / dotenv, content)
+                result = ws.authorize()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(detail, result.stderr)
+                self.assertEqual(list(ws.home.glob("data/direnv/*/*")), [], "nothing is authorized or bound")
+
+    def test_dotenv_that_sets_nothing_is_bound_by_its_bytes(self):
+        ws = self.workspace()
+        ws.write(ws.sdk / ".env", "# no variables\n")
+        self.assert_authorized(ws)
+        self.assert_builds(ws)
+        (ws.sdk / BUILT).unlink()
+        ws.write(ws.sdk / ".env", "# no variables\nFIXTURE_FROM_DOTENV=1\n")
+        self.assert_refused_before_exec(ws, ".env")
+
+    def test_exclude_setting_never_unbinds_a_sibling(self):
+        # The plugin splits NIX_FLAKE_OVERRIDE_EXCLUDE on bash's IFS (comma,
+        # space, tab, newline), so it substitutes nim-stew for "nim-stew\r".
+        ws = self.workspace()
+        ws.env["NIX_FLAKE_OVERRIDE_EXCLUDE"] = "nim-stew\r"
+        self.assert_authorized(ws)
+        ws.change_stew()
+        self.assert_refused_before_exec(ws, "sibling nim-stew", "stew.nim")
+
+    def test_plugin_settings_are_read_as_direnv_exec_reverts_a_loaded_envrc(self):
+        # In a shell where direnv loaded another .envrc, `direnv exec` first
+        # reverts that load: an override it set is dropped, and a setting it
+        # replaced comes back, here the root the plugin finds siblings under.
+        ws = self.workspace()
+        alternate = ws.stew.parent.parent / "alternate"
+        ws.write(alternate / "nim-stew" / "flake.nix", "{ outputs = _: { }; }\n")
+        ws.write(alternate / "nim-stew" / "stew.nim", "proc stew*() = discard\n")
+        ws.commit(alternate / "nim-stew")
+        loaded = {"NIX_FLAKE_OVERRIDE_INPUTS": "nim-stew=path:/nonexistent", "NIX_FLAKE_OVERRIDE_SIBLINGS_ROOT": ""}
+        diff = {"p": {"NIX_FLAKE_OVERRIDE_SIBLINGS_ROOT": str(alternate)}, "n": loaded}
+        ws.env.update(loaded, DIRENV_DIFF=base64.urlsafe_b64encode(zlib.compress(json.dumps(diff).encode())).decode())
+        self.assert_authorized(ws)
+        ws.change_stew()  # not the nim-stew the plugin would substitute
+        self.assert_builds(ws)
+        (ws.sdk / BUILT).unlink()
+        ws.write(alternate / "nim-stew" / "stew.nim", 'proc stew*() = echo "changed"\n')
+        self.assert_refused_before_exec(ws, "sibling nim-stew", "stew.nim")
 
 
 if __name__ == "__main__":

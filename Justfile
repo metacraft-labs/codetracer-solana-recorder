@@ -20,13 +20,16 @@ build-decoder:
   "${SOLANA_CI_PYTHON:-python3}" scripts/allow-declared-nim-env.py --check
   cd ../codetracer-trace-format-nim && direnv exec . just build-ct-print
 
-test: test-scripts build-decoder
+test: build-decoder
   cargo test --locked
   bash tests/verify-cli-convention-no-silent-skip.sh
 
 t: test
 
-# Unit tests of scripts/ (need the dev shell's SOLANA_CI_GIT, SOLANA_CI_DIRENV and just)
+# prepare-ci runs these; they need the dev shell's SOLANA_CI_GIT and
+# SOLANA_CI_DIRENV as immutable store files, and just.
+#
+# Unit tests of scripts/
 test-scripts:
   "${SOLANA_CI_PYTHON:-python3}" -B -m unittest discover -s tests -p 'test_*.py'
 
@@ -49,13 +52,14 @@ fmt: format
 # Recorder-specific CI prep, run by the shared reusable-recorder-ci workflow
 # (nixos-modules) after setup-dev-env, before lint/test. Installs the Nim
 # dependencies of the codetracer-trace-format-nim sibling and builds ct-print
-# there. Shebang recipe so shell state persists across lines.
+# there. Shebang recipe so shell state persists across lines. The unit tests of
+# scripts/ run first, so a broken authorization script fails before it runs.
 #
 # The trace writer's C ABI archive is NOT built here. The
 # codetracer_trace_writer_nim crate's build script compiles and links it, with
 # the flags the library requires (one process heap, --threads:off). An archive
 # built here would not be the one linked, and its flags could only drift.
-prepare-ci:
+prepare-ci: test-scripts
   #!/usr/bin/env bash
   set -euo pipefail
   "$SOLANA_CI_PYTHON" scripts/allow-declared-nim-env.py

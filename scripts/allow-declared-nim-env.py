@@ -7,13 +7,19 @@ source substitutions, global trust, compiler bypass or changed test commands.
 Besides the tracked `.envrc` bytes, the authorization binds every input that
 `.envrc` sources when direnv loads it:
 
-* the untracked `.env` that `dotenv_if_exists` loads (its bytes, or absence);
+* the untracked `.env` that `dotenv_if_exists` loads: its bytes, or absence.
+  The variables a `.env` sets (DIRENV_DIR, PATH, NIX_FLAKE_OVERRIDE_*, ...)
+  can redirect what the plugin substitutes, so a `.env` that sets any, or
+  that is not a regular file, is refused;
 * the flake-overrides plugin: the `../direnv-nix-flake-overrides` sibling
   copy, or else each hash-pinned `source_url`, whose cached copy (which direnv
   sources without hashing it again) must still match its pin;
-* each sibling checkout that `NIX_FLAKE_OVERRIDE_AUTO=1` substitutes for an
-  input of the Nim flake: its path, HEAD, index and tracked worktree bytes,
-  which is what Nix reads from the `git+file:` input the plugin passes.
+* each sibling checkout that `NIX_FLAKE_OVERRIDE_AUTO=1` can substitute for
+  an input of the Nim flake: its path, HEAD, index and tracked worktree bytes,
+  which is what Nix reads from the `git+file:` input the plugin passes. The
+  plugin's settings are taken from the environment `direnv exec` gives the
+  `.envrc`, and NIX_FLAKE_OVERRIDE_EXCLUDE is not applied: a sibling it
+  excludes is bound all the same.
 
 The binding is written beside direnv's own authorization record, as
 `<direnv data dir>/sourced-binding/<allow hash>.json`. `--check`, which
@@ -31,7 +37,7 @@ import re
 import stat
 import subprocess
 import sys
-import tomllib
+import zlib
 
 if sys.argv[1:] not in ([], ["--check"]):
     raise SystemExit("usage: allow-declared-nim-env.py [--check]")
@@ -56,6 +62,7 @@ if check:
     if binding_file is None or not binding_file.is_file():
         print(f"no scoped authorization binding for {envrc}; direnv's own authorization decides", file=sys.stderr)
         sys.exit()
+    print(f"checking the inputs {binding_file} binds before direnv exec loads {envrc}", file=sys.stderr)
 if sdk.is_symlink() or not sdk.is_dir() or (sdk / ".git").is_symlink() or not (sdk / ".git").is_dir():
     raise RuntimeError("declared Nim CI sibling must be a direct primary checkout")
 def identity(path):
@@ -93,7 +100,10 @@ env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
 def read(*args):
     return subprocess.check_output([str(git), "--git-dir=" + str(sdk / ".git"), "--work-tree=" + str(sdk), *args], cwd=sdk, env=env)
-lock = tomllib.loads((root / "repro.lock").read_text())
+def declared_lock():
+    import tomllib  # Python 3.11+; not needed by a --check that finds no binding
+    return tomllib.loads((root / "repro.lock").read_text())
+lock = declared_lock()
 selected = [d for d in lock["lock"]["deps"] if d["name"] == "codetracer-trace-format-nim"]
 # A v2 lock records the checkout location as `path`. A v3 lock
 # (reprobuild.solved-graph-lock.v3) records no location: its readers derive
@@ -178,16 +188,40 @@ def flake_overrides_plugin():
         if cached.exists() and hashlib.new(algorithm, cached.read_bytes()).digest() != expected:
             raise RuntimeError(f"cached copy of {url} differs from its pinned {pin}: {cached}")
     return {"sibling copy": loaded(plugin_copy), "source_url pins": pins}
-def override_settings(dotenv):
-    # The plugin reads NIX_FLAKE_OVERRIDE_* after `dotenv_if_exists` applied the
-    # .env over the inherited environment; the .env is parsed by direnv itself.
-    settings = {key: value for key, value in os.environ.items() if key.startswith("NIX_FLAKE_OVERRIDE_")}
-    if dotenv.is_file():
+def dotenv_input():
+    # `dotenv_if_exists .env` loads a regular .env (or the file a symlink names)
+    # with direnv's own parser. Other kinds are recorded, not taken as absent.
+    dotenv = sdk / ".env"
+    if not dotenv.exists():
+        return {"path": str(dotenv), "kind": "absent", "sha256": None, "sets": []}
+    if not dotenv.is_file():
+        return {"path": str(dotenv), "kind": "not a regular file", "sha256": None, "sets": []}
+    data = dotenv.read_bytes()
+    try:
+        parsed = json.loads(subprocess.run([str(direnv), "dotenv", "json", "/dev/stdin"], input=data, stdout=subprocess.PIPE, check=True, cwd=sdk).stdout)
+    except (subprocess.CalledProcessError, ValueError) as error:
+        raise RuntimeError(f"direnv cannot parse the .env the declared Nim environment loads: {dotenv}") from error
+    return {"path": str(dotenv), "kind": "file", "sha256": hashlib.sha256(data).hexdigest(), "sets": sorted(parsed)}
+def exec_environment():
+    # What `direnv exec` gives the .envrc: the caller's environment with the
+    # changes of a loaded .envrc (DIRENV_DIFF, which direnv must decode too)
+    # reverted, and without direnv's context variables.
+    environment = dict(os.environ)
+    if environment.get("DIRENV_DIFF"):
         try:
-            parsed = json.loads(subprocess.check_output([str(direnv), "dotenv", "json", str(dotenv)], cwd=sdk))
-        except (subprocess.CalledProcessError, ValueError) as error:
-            raise RuntimeError(f"cannot parse the .env the declared Nim environment loads: {dotenv}") from error
-        settings.update((key, value) for key, value in parsed.items() if key.startswith("NIX_FLAKE_OVERRIDE_"))
+            diff = json.loads(zlib.decompress(base64.urlsafe_b64decode(environment["DIRENV_DIFF"].strip())))
+            previous, loaded_env = dict(diff.get("p") or {}), dict(diff.get("n") or {})
+        except (ValueError, TypeError, AttributeError, zlib.error) as error:
+            raise RuntimeError("cannot decode DIRENV_DIFF, which direnv exec reverts before it loads the .envrc") from error
+        for key in loaded_env:
+            environment.pop(key, None)
+        environment.update(previous)
+    for key in ("DIRENV_DIFF", "DIRENV_DIR", "DIRENV_FILE", "DIRENV_DUMP_FILE_PATH", "DIRENV_WATCHES"):
+        environment.pop(key, None)
+    return environment
+def override_settings():
+    # The .envrc exports AUTO and its strip suffixes itself; the rest is inherited.
+    settings = {key: value for key, value in exec_environment().items() if key.startswith("NIX_FLAKE_OVERRIDE_")}
     for name in ("NIX_FLAKE_OVERRIDE_INPUTS", "NIX_FLAKE_OVERRIDE_SIBLINGS", "NIX_FLAKE_OVERRIDE_FLAKES"):
         if settings.get(name):
             raise RuntimeError(f"{name} overrides declared Nim flake inputs with sources this authorization cannot bind")
@@ -229,35 +263,31 @@ def substituted_sibling(name, directory):
 def substituted_siblings(settings):
     # The plugin's NIX_FLAKE_OVERRIDE_AUTO pass: each input of the flake's lock
     # is tried as a sibling of its name, then with each strip suffix removed;
-    # the first that is a directory is substituted when it holds a flake.nix
-    # and NIX_FLAKE_OVERRIDE_EXCLUDE does not name the input.
+    # the first that is a directory is substituted when it holds a flake.nix.
+    # NIX_FLAKE_OVERRIDE_EXCLUDE, which the plugin splits by bash's rules, is
+    # not applied: a sibling it may exclude is bound all the same.
     lock = json.loads((sdk / "flake.lock").read_bytes())
     exported = re.search(r"^export NIX_FLAKE_OVERRIDE_AUTO_STRIP_SUFFIXES=(\S*)$", envrc.read_text(), re.M)
     suffixes = exported.group(1).strip("'\"") if exported else settings.get("NIX_FLAKE_OVERRIDE_AUTO_STRIP_SUFFIXES", "")
     suffixes = [suffix for suffix in re.split(r"[, ]+", suffixes) if suffix]
-    excluded = set(re.split(r"[,\s]+", settings.get("NIX_FLAKE_OVERRIDE_EXCLUDE", "")))
     siblings = Path(os.path.realpath(sdk / (settings.get("NIX_FLAKE_OVERRIDE_SIBLINGS_ROOT") or "..")))
     bound = {}
     for name in sorted(lock["nodes"][lock["root"]].get("inputs", {})):
         candidates = [name] + [name[: -len(suffix)] for suffix in suffixes if name.endswith(suffix) and name != suffix]
         directory = next((siblings / candidate for candidate in candidates if (siblings / candidate).is_dir()), None)
-        if directory is None or name in excluded or not (directory / "flake.nix").is_file():
+        if directory is None or not (directory / "flake.nix").is_file():
             bound[name] = None
         else:
             bound[name] = substituted_sibling(name, Path(os.path.realpath(directory)))
     return bound
 def binding():
     tracked = snapshot()
-    dotenv = sdk / ".env"
-    if dotenv.is_dir():
-        dotenv = dotenv / ".env"  # what `dotenv_if_exists .env` loads from a directory
-    settings = override_settings(dotenv)
     return tracked, {
         "declared revision": revision,
         "tracked source": hashlib.sha256(json.dumps(tracked, sort_keys=True).encode()).hexdigest(),
-        ".env": {"path": str(dotenv), "sha256": loaded(dotenv)},
+        ".env": dotenv_input(),
         "flake-overrides plugin": flake_overrides_plugin(),
-        "sibling": substituted_siblings(settings),
+        "sibling": substituted_siblings(override_settings()),
     }
 def changed_inputs(bound, now):
     changed = []
@@ -290,6 +320,9 @@ if check:
         raise RuntimeError("declared Nim environment input differs from its authorization: " + "; ".join(changed) + " (re-run scripts/allow-declared-nim-env.py to authorize the current inputs)")
     print(json.dumps({"declaredRevision": revision, "verifiedBinding": str(binding_file), "substitutedSiblings": substituted(before)}))
     sys.exit()
+dotenv = before[".env"]
+if dotenv["kind"] not in ("absent", "file") or dotenv["sets"]:
+    raise RuntimeError(f"declared Nim environment's {dotenv['path']} " + (f"sets {', '.join(dotenv['sets'])}" if dotenv["sets"] else f"is {dotenv['kind']}") + "; this authorization accepts only an absent .env or one that sets nothing, as its variables can redirect what the .envrc sources")
 # The binding is in place before direnv records the authorization, so the
 # authorization never exists without it.
 allow_record, binding_file = authorization()
