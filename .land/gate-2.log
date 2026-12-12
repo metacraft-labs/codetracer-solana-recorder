@@ -1,0 +1,2653 @@
+codetracer-solana-recorder -- integrator gate log 2
+lander cloud-land-5, batch b-codetracer-solana-recorder-1 (1 input), run 2026-12-12 (UTC)
+
+=== MERGE RECORD
+base (landing branch)  agents @ d3a17ec8f79d383b14da2b190b07bfae5333808a   (git rev-parse HEAD after checkout -B: d3a17ec8f79d383b14da2b190b07bfae5333808a)
+inputs, in order, each reviewed LAND at exactly this head:
+  1. claude/empty-chain-record-verdict-rzssj3 @ ea0b00541902537a42e668ea925a5c0d38fcda35
+     (git merge-base --is-ancestor ea0b0054... origin/claude/empty-chain-record-verdict-rzssj3: exit 0; branch tip == ea0b0054...)
+merges:
+  claude/empty-chain-record-verdict-rzssj3@ea0b00541902537a42e668ea925a5c0d38fcda35 -> 539581e87b4cf2b2dd5b913fc9a6668bbc9c2262
+  (git merge --no-ff --no-edit ea0b0054...; clean, 'ort' strategy, no conflicts, nothing resolved; dropped: none)
+batch head (merge commit)      539581e87b4cf2b2dd5b913fc9a6668bbc9c2262
+git rev-parse HEAD at gate start 539581e87b4cf2b2dd5b913fc9a6668bbc9c2262
+TESTED TREE                    b63a6820b73bba75ad3dfe6043b82b09171e9a54  (git rev-parse HEAD^{tree} at 539581e8, before this log was added)
+diff vs base: src/onchain/oracle.rs (+24 -15), tests/test_oracle_verdicts.rs (+30); 2 files, 54 insertions, 15 deletions.
+No other change was made to the tree: no fix, no formatting, no lockfile refresh, no regenerated file.
+
+=== GATE DEFINITION (what this repository declares as its landing gate)
+Sources read: AGENTS.md (absent in this repo), Justfile, .pre-commit-config.yaml
+(no pre-push stage configured), .github/workflows/*.yml, and the reusable
+workflow ci.yml calls: metacraft-labs/devops-modules
+.github/workflows/reusable-recorder-ci.yml@dev (read at d23a2edd79e8).
+
+reusable-recorder-ci `lint-and-test`, per runner leg, after setup-dev-env (nix):
+  dev-exec just prepare-ci   (prepare-recipe: prepare-ci, from ci.yml)
+  dev-exec just lint         = cargo fmt --check
+                               cargo clippy --locked --all-targets -- -D warnings
+                               bash tests/verify-cli-convention-no-silent-skip.sh
+  dev-exec just test         = just build-decoder
+                                 (cd ../codetracer-trace-format-nim && direnv exec . just build-ct-print)
+                               cargo test --locked
+                               bash tests/verify-cli-convention-no-silent-skip.sh
+  where dev-exec = `nix develop --profile <tmp>/profile --command <cmd>` (metacraft-github-actions
+  setup-dev-env, nix flavor; no flake-override-inputs passed by recorder-ci).
+Justfile build recipe: just build = cargo build --locked.
+pre-commit (.pre-commit-config.yaml, stage pre-commit):
+  check-added-large-files --maxkb=1024   (pre-commit/pre-commit-hooks v6.0.0)
+  ban-added-ct-recordings                (metacraft-labs/devops-modules @ 6ba34072850f)
+
+Gate steps run here (linux x86_64 leg), each a separate step in this log:
+  H1 pre-commit check-added-large-files   (staged merge, see F2)
+  H2 pre-commit ban-added-ct-recordings   (staged merge, see F2)
+  H3 check-added-large-files --enforce-all on the merge's changed paths (direct, see F2)
+  H4 mcl-ban-added-paths --preset ct-recordings on the merge's changed paths (direct, see F2)
+  S1 just prepare-ci
+  S2 just build
+  S3 just lint      (recipe as CI runs it)
+  S4 just test      (recipe as CI runs it)
+  If S3 or S4 stops at a failing line, its remaining lines are run as their own steps so
+  that every check still runs; when they pass, the recipe step covers them.
+
+=== ENVIRONMENT (how this container ran the gate; every adaptation is listed)
+Container: linux x86_64 (4 vCPU, 15 GiB RAM, no swap), Nix 2.34.6 (multi-user install; nix-daemon started
+  by the integrator so the unprivileged gate user can use the store).
+Gate user (convention a): every gate step ran as user `gate` (uid 30033, created with useradd -m), never as
+  root, via `su - gate -c 'timeout <T> bash -l <step script>'` (login shell). The worktree and the four
+  siblings were chowned to gate for the run. /opt/gate/gate-env.sh (sourced by every step) sets only the
+  proxy/CA variables (a readable copy of the container's agent-proxy CA bundle), NIX_REMOTE=daemon and the
+  Nix profile bin dir on PATH; no toolchain is put on PATH by it.
+Toolchains: the repository's own Nix dev shell (flake.nix devShells.x86_64-linux.default), realized ONCE
+  by root (setup, not a gate step):
+    nix develop --profile /root/devshell/profile --no-write-lock-file --accept-flake-config \
+      <223 x --override-input <input> git+https://github.com/<o>/<r>?rev=<locked rev>&shallow=1> \
+      '.#devShells.x86_64-linux.default' --command true
+  The overrides are generated from flake.lock by the fleet's override script (rule 8: the container's
+  GitHub proxy refuses github: tarballs); every override pins the exact locked revision. flake.lock was
+  not modified (git status clean).
+  Realized env: /nix/store/w4s7bwhwzz2iwnp9qv437ffhzrph9cfj-nix-shell-env (GC-rooted by /root/devshell/profile);
+  realization: exit 0, 2008s (1995 derivations built, 382 paths from cache.nixos.org).
+  Every gate step entered it as gate with: nix develop /nix/store/w4s7bwhwzz2iwnp9qv437ffhzrph9cfj-nix-shell-env --command <cmd>
+  (CI's dev-exec runs `nix develop --profile <tmp> --command <cmd>` on the flake; this is the same saved
+  environment, entered without re-evaluating the flake).
+  In it: rustc 1.97.1 (8bab26f4f 2026-07-14) and cargo 1.97.1 (fenix, the version flake.nix pins, wrapped
+  with -C linker-features=-lld), rustfmt/clippy from the same toolchain, nim 2.2.4, nimble 0.20.1,
+  just 1.51.0, direnv 2.37.1, cargo-build-sbf 3.1.11 (+ solana platform-tools v1.52), capnp 1.4.0,
+  zstd 1.5.7, git 2.54.0. python3 on PATH is the system /usr/local/bin/python3 3.13.18 (the shell does not
+  provide one; SOLANA_CI_PYTHON points at the shell's python3 3.13.15).
+  One fixed-output source could not be downloaded: cargo-build-sbf's agave v3.1.11 source
+  (https://github.com/anza-xyz/agave/archive/v3.1.11.tar.gz -> 403 from the proxy). It was supplied by
+  `git clone --depth 1 --branch v3.1.11 https://github.com/anza-xyz/agave` (commit 81d1f5fb0c75), .git
+  removed, `nix-store --add-fixed --recursive sha256` -> /nix/store/fzr4ihb1jkg9pjvd9d682yvjg4ax2vb1-source,
+  whose NAR hash sha256-gTN+SzfOz3uPq/nDGsiBz3Y4GnV0hm+1qV7Q1Gwcb2g= equals the derivation's pinned hash.
+  Nothing else was substituted by hand; all other paths came from cache.nixos.org or were built.
+Siblings (Cargo path deps ../codetracer-trace-format/*, and ../codetracer-trace-format-nim for ct-print),
+  cloned with plain git next to the worktree at the revisions repro.lock pins (the same pins setup-dev-env
+  uses; scripts/allow-declared-nim-env.py enforces the Nim one):
+    codetracer-trace-format      096e3f5cb73f125390dc394957b3faaa958a3e93
+    codetracer-trace-format-nim  df5d2d021c5273b422e9757c18cf465101369961
+    nim-stew                     dc32244eb18e35c20145330a179de38d64867c49
+    nim-results                  84b23a838da9edb158c54e80590841f6b6fd3201
+  `cargo metadata --locked` resolved against them without lock changes.
+  The Nim sibling's own flake (entered by `just build-decoder` through `direnv exec .`) was evaluated by
+  the gate user with NO overrides: its locked inputs were already in the store under their pinned NAR
+  hashes, so Nix substituted them by hash and its flake.lock stayed untouched. Its .envrc fetched the
+  flake-overrides plugin from its pinned URL (content hash matched).
+Environment variables set for the steps beyond the dev shell: GITHUB_WORKSPACE=<worktree> (CI sets it;
+  `just prepare-ci` reads it). Nothing else CI-specific.
+pre-commit: 4.7.0 from PyPI into /home/gate/.venvs/pre-commit (the config names prek or pre-commit; the
+  dev shell provides neither). Hook repos fetched by pre-commit at the config's pinned revs.
+
+=== CI MATRIX LEGS (F1) -- every leg the repository's workflows define
+ci.yml -> devops-modules reusable-recorder-ci.yml@dev, job lint-and-test, matrix `runners` (default, ci.yml passes none):
+  1. [self-hosted, linux, x64]    RUN      emulated here: linux x86_64 container, the repo's Nix dev shell,
+                                           just prepare-ci / just lint / just test (+ just build, pre-commit hooks)
+  2. [self-hosted, linux, arm64]  NOT RUN  no arm64 host in this container
+  3. [self-hosted, macos, arm64]  NOT RUN  no macOS host in this container
+ci-reprobuild.yml, job reprobuild (repro build --tool-provisioning=path; repro test --no-certify --tool-provisioning=path):
+  4. linux-x64                    NOT RUN  needs setup-dev-env env-flavor=reprobuild: a CI GitHub-App token (secrets
+                                           CI_TOKEN_PROVIDER_*), the org Attic cache (unreachable here) or the reprobuild
+                                           pin prerelease / source build to get `repro`, and the private workspace-lock
+                                           manifests; not reproducible in this container within budget. The workflow's own
+                                           header records 0 green runs on any leg since 2026-07 (linux-x64 77 failure / 0 success).
+  5. linux-arm64                  NOT RUN  no arm64 host (and the reasons of leg 4)
+  6. macos-arm64                  NOT RUN  no macOS host (and the reasons of leg 4)
+  7. windows-x64                  NOT RUN  no Windows host (and the reasons of leg 4)
+  8. windows-arm64                NOT RUN  no Windows host (and the reasons of leg 4)
+cross-repo-tests.yml, job wdio-integration:
+  9. [self-hosted, nixos]         NOT RUN  builds codetracer (ct + db-backend) and codetracer-vscode-extension with Nix,
+                                           records a Solana fixture and runs WDIO smoke/deep e2e tests under xvfb; needs the
+                                           CI GitHub-App token and the self-hosted NixOS runner; out of this container's scope.
+publish-aur / publish-chocolatey / publish-deb / publish-homebrew / publish-rpm / publish-scoop:
+ 10-15. push-aur, build-and-publish (chocolatey), build-and-publish-deb, refresh-formula (homebrew),
+        build-and-publish-rpm, refresh-manifest (scoop) -- one job each, no matrix
+                                  NOT RUN  release-only: triggered by `push: tags: ['v*']` or workflow_dispatch, not by
+                                           landing; not part of the landing gate.
+
+=== ADDED/CHANGED FILES CHECK (F2) -- both methods were used
+The merge adds no file; it modifies two (git diff --name-status d3a17ec8 539581e8):
+  M src/onchain/oracle.rs (15107 bytes)   M tests/test_oracle_verdicts.rs (20393 bytes)
+Method 1 (step H1H2, staged): HEAD was detached at the merge and soft-reset to the base, so the index
+  (= the merge tree) was staged against the base; `pre-commit run --hook-stage pre-commit` then ran the
+  configured hooks on the staged paths; HEAD was restored afterwards (the branch ref never moved).
+  check-added-large-files: Passed (acts on staged ADDED paths; there are none).
+  ban-added-ct-recordings: "(no files to check)" -- pre-commit's selector for it is `\.ct($|/)` and no
+  staged path matches it, so it had nothing to refuse. That is the hook's verdict on this diff, not a
+  skipped check.
+Method 2 (step H3H4, direct): each check run on the added+changed paths themselves:
+  check-added-large-files --enforce-all --maxkb=1024 <both paths> (from the hook env pre-commit built): exit 0
+  pre-commit run ban-added-ct-recordings --files <both paths>: no path matches `\.ct($|/)`, exit 0.
+No pre-push stage is configured (.pre-commit-config.yaml sets no default_install_hook_types / stages).
+
+=== STEP SUMMARY (in run order; every step ran as user 'gate', login shell, under timeout)
+step               exit    dur  HEAD         label
+H1H2-hooks-staged     0     9s  539581e87b4c pre-commit hooks (check-added-large-files, ban-added-ct-recordings) on the STAGED merge
+H3H4-hooks-direct     0     0s  539581e87b4c hook checks run directly on the merge's added/changed paths
+S1-prepare-ci         0    34s  539581e87b4c just prepare-ci (CI: Prepare (recorder-specific))
+S2-build              0   194s  539581e87b4c just build (cargo build --locked)
+S3-lint               0   180s  539581e87b4c just lint (CI: Lint) = cargo fmt --check; cargo clippy --locked --all-targets -- -D warnings; bash tests/verify-cli-convention-no-silent-skip.sh
+S4-test               0   509s  539581e87b4c just test (CI: Test) = just build-decoder; cargo test --locked; bash tests/verify-cli-convention-no-silent-skip.sh
+
+=== STEP COUNT
+Checks the gate defines for the leg run here: 10
+   1 pre-commit check-added-large-files          -> H1H2-hooks-staged   Passed
+   2 pre-commit ban-added-ct-recordings          -> H1H2-hooks-staged   no staged path matches \.ct($|/) (nothing to refuse)
+   3 just prepare-ci                             -> S1-prepare-ci       exit 0
+   4 just build (cargo build --locked)           -> S2-build            exit 0
+   5 cargo fmt --check                           -> S3-lint             passed (recipe continued)
+   6 cargo clippy --locked --all-targets -- -D warnings -> S3-lint      passed (0 warnings)
+   7 verify-cli-convention-no-silent-skip.sh     -> S3-lint             all checks passed
+   8 just build-decoder (direnv exec . just build-ct-print) -> S4-test   ct-print built [SuccessX]
+   9 cargo test --locked                         -> S4-test             21 result lines: 241 passed, 0 failed, 0 ignored; 0 "SKIP:" lines
+  10 verify-cli-convention-no-silent-skip.sh     -> S4-test             all checks passed
+Checks that actually ran: 10 of 10 (plus 2 extra direct checks for F2 in H3H4-hooks-direct).
+Logged steps: 6 (H1H2-hooks-staged, H3H4-hooks-direct, S1-prepare-ci, S2-build, S3-lint, S4-test); all exit 0.
+Every recipe ran to its end, so no recipe line had to be re-run on its own.
+The merge's regression test test_an_empty_record_is_unchecked (tests/test_oracle_verdicts.rs) ran: ok.
+No test skipped because of root or non-root: the run was unprivileged, and the suite printed no SKIP line.
+
+=== BASE COMPARISON
+No gate step failed on the merged tree, so no step had to be re-run on the base tip (d3a17ec8f79d).
+step | merged | base | note
+H1H2-hooks-staged | PASS | not run | merged passed; no comparison needed
+H3H4-hooks-direct | PASS | not run | merged passed; no comparison needed
+S1-prepare-ci     | PASS | not run | merged passed; no comparison needed
+S2-build          | PASS | not run | merged passed; no comparison needed
+S3-lint           | PASS | not run | merged passed; no comparison needed
+S4-test           | PASS | not run | merged passed; no comparison needed
+
+=== FULL STEP OUTPUT (each step: command, HEAD, start, complete output, exit, duration)
+
+=== STEP H1H2-hooks-staged: pre-commit hooks (check-added-large-files, ban-added-ct-recordings) on the STAGED merge
+run as : gate (uid 30033) via: su - gate -c 'timeout 900 bash -l /opt/gate/steps/H1H2-hooks-staged.sh'
+cwd    : /home/user/codetracer-solana-recorder
+command: source /opt/gate/hooks-staged.sh
+HEAD   : 539581e87b4cf2b2dd5b913fc9a6668bbc9c2262  tree b63a6820b73bba75ad3dfe6043b82b09171e9a54
+start  : 2026-12-12T09:24:02Z
+--- output ---
++ git diff --staged --name-status   (staged = merge tree vs base)
+M	src/onchain/oracle.rs
+M	tests/test_oracle_verdicts.rs
++ git diff --staged --name-only --diff-filter=A   (ADDED paths the hooks act on)
+(end of added list)
++ /home/gate/.venvs/pre-commit/bin/pre-commit --version
+pre-commit 4.7.0
++ /home/gate/.venvs/pre-commit/bin/pre-commit run --hook-stage pre-commit --verbose --color never
+[INFO] Initializing environment for https://github.com/pre-commit/pre-commit-hooks.
+[INFO] Initializing environment for https://github.com/metacraft-labs/devops-modules.
+[INFO] Installing environment for https://github.com/pre-commit/pre-commit-hooks.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+[INFO] Installing environment for https://github.com/metacraft-labs/devops-modules.
+[INFO] Once installed this environment will be reused.
+[INFO] This may take a few minutes...
+check for added large files..............................................Passed
+- hook id: check-added-large-files
+- duration: 0.05s
+ban added .ct recordings.............................(no files to check)Skipped
+- hook id: ban-added-ct-recordings
++ restored: HEAD=539581e87b4cf2b2dd5b913fc9a6668bbc9c2262 branch=claude/land-codetracer-solana-recorder-2 status:
+(end status)
+--- end output ---
+exit   : 0
+end    : 2026-12-12T09:24:11Z
+duration: 9s
+
+=== STEP H3H4-hooks-direct: hook checks run directly on the merge's added/changed paths
+run as : gate (uid 30033) via: su - gate -c 'timeout 600 bash -l /opt/gate/steps/H3H4-hooks-direct.sh'
+cwd    : /home/user/codetracer-solana-recorder
+command: source /opt/gate/hooks-direct.sh
+HEAD   : 539581e87b4cf2b2dd5b913fc9a6668bbc9c2262  tree b63a6820b73bba75ad3dfe6043b82b09171e9a54
+start  : 2026-12-12T09:24:15Z
+--- output ---
+changed/added paths: src/onchain/oracle.rs tests/test_oracle_verdicts.rs
++ /home/gate/.cache/pre-commit/repo8qut_d9u/py_env-python3.13/bin/check-added-large-files --enforce-all --maxkb=1024 src/onchain/oracle.rs tests/test_oracle_verdicts.rs
+H3 check-added-large-files --enforce-all exit=0
+-rw-r--r-- 1 gate gate 15107 Dec 12 08:37 src/onchain/oracle.rs
+-rw-r--r-- 1 gate gate 20393 Dec 12 08:37 tests/test_oracle_verdicts.rs
++ /home/gate/.venvs/pre-commit/bin/pre-commit run ban-added-ct-recordings --verbose --color never --files src/onchain/oracle.rs tests/test_oracle_verdicts.rs
+ban added .ct recordings.............................(no files to check)Skipped
+- hook id: ban-added-ct-recordings
+H4 ban-added-ct-recordings (hook selector \.ct($|/) over changed paths) exit=0
+--- end output ---
+exit   : 0
+end    : 2026-12-12T09:24:15Z
+duration: 0s
+
+=== STEP S1-prepare-ci: just prepare-ci (CI: Prepare (recorder-specific))
+run as : gate (uid 30033) via: su - gate -c 'timeout 1800 bash -l /opt/gate/steps/S1-prepare-ci.sh'
+cwd    : /home/user/codetracer-solana-recorder
+command: export GITHUB_WORKSPACE=/home/user/codetracer-solana-recorder
+nix develop /nix/store/w4s7bwhwzz2iwnp9qv437ffhzrph9cfj-nix-shell-env --command just prepare-ci
+HEAD   : 539581e87b4cf2b2dd5b913fc9a6668bbc9c2262  tree b63a6820b73bba75ad3dfe6043b82b09171e9a54
+start  : 2026-12-12T09:24:20Z
+--- output ---
+CodeTracer Solana Recorder dev shell
+{"declaredRevision": "df5d2d021c5273b422e9757c18cf465101369961", "trackedSourceCount": 423, "envrcSHA": "c9b41f18d3c3c24e3c803a1718311fa554be955319d3f448d38df70dddabce66", "sourceGuard": true, "completeTrackedSourceSHA": "4d4841dd676d2921213a08e08df45421fc6966f79b5325d9911538b56d35a4f6", "authorizedOnly": "/home/user/codetracer-trace-format-nim"}
+    Prompt: No local packages.json found, download it from internet? -> [forced yes]
+Downloading Official package list
+    Success Package list downloaded.
+Downloading https://github.com/status-im/nim-stew using git
+    Warning Error getting official releases from github
+Downloading https://github.com/arnetheduck/nim-results using git
+     Info:  Ignoring results:0.4.0 because out of range >= 0.5.0
+Downloading https://github.com/status-im/nim-unittest2 using git
+     Info:  Ignoring unittest2:0.2.6 because out of range >= 0.3.0
+     Info:  Ignoring unittest2:0.2.5 because out of range >= 0.3.0
+     Info:  Ignoring unittest2:0.2.4 because out of range >= 0.3.0
+Downloading https://github.com/arnetheduck/nim-results using git
+Downloading https://github.com/arnetheduck/nim-results using git
+Hint: used config file '/nix/store/p7clanchx0dpjlx6r0dqmlcs5wrdhw75-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/nim.cfg' [Conf]
+Hint: used config file '/nix/store/p7clanchx0dpjlx6r0dqmlcs5wrdhw75-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4/etc/nim/config.nims' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/nim.cfg' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/config.nims' [Conf]
+......................................................................................................................................
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(1178, 6) Hint: 'clearUsed' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(65, 13) Warning: imported and not used: 'widestrs' [UnusedImport]
+..............
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1012, 6) Hint: 'appendU16LE' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1016, 6) Hint: 'appendU32LE' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1022, 6) Hint: 'appendVarintStr' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/record_chunk.nim(25, 27) Warning: imported and not used: 'types' [UnusedImport]
+....
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/cbor.nim(91, 3) Hint: 'CborKey0' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(452, 9) Hint: 'vid' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(453, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(462, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(480, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(481, 9) Hint: 'index' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(482, 9) Hint: 'itemPlace' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(487, 9) Hint: 'id' is declared but not used [XDeclaredButNotUsed]
+..............
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/cow_btree.nim(86, 3) Hint: 'HeaderTotal' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim(64, 6) Hint: 'dataToJsonValue' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim(26, 43) Warning: imported and not used: 'base64' [UnusedImport]
+CC: pebffvat_fgngr
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@ssystem@sexceptions.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sdigitsutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sassertions.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sdragonbox.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sformatfloat.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sobjectdollar.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@ssystem@sdollars.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@ssyncio.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@ssystem.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sparseutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@smath.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@salgorithm.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sunicode.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sstrutils.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@soscommon.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@sprivate@sospaths2.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@soptions.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@stimes.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@senvvars.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@sstd@scmdline.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sos.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sparseopt.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@shashes.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@scollections@stables.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sstreams.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@slexbase.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sparsejson.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sjson.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@sbase64.nim
+CC: @m..@s..@s..@sgate@s.nimble@spkgs2@sresults-0.5.1-a9c011f74bc9ed5c91103917b9f382b12e82a9e7@sresults.nim
+CC: @mcodetracer_ctfs@ssha256.nim
+CC: @mcodetracer_ctfs@slive_page.nim
+CC: @mcodetracer_ctfs@stypes.nim
+CC: @mcodetracer_ctfs@sbase40.nim
+CC: @mcodetracer_ctfs@sinterning_set.nim
+CC: @mcodetracer_ctfs@scontainer.nim
+CC: @mcodetracer_ctfs@smember_view.nim
+CC: @mcodetracer_ctfs@svariable_record_table.nim
+CC: @mcodetracer_trace_types.nim
+CC: @mcodetracer_trace_writer@svarint.nim
+CC: @mcodetracer_trace_writer@suuid_v7.nim
+CC: @mcodetracer_trace_writer@smeta_dat.nim
+CC: @mcodetracer_trace_writer@sentry_identity.nim
+CC: @mcodetracer_trace_writer@sinterning_table.nim
+CC: @mcodetracer_ctfs@szstd_bindings.nim
+CC: @mcodetracer_ctfs@schunk_cache.nim
+CC: @mcodetracer_trace_writer@srecord_chunk.nim
+CC: @mcodetracer_trace_writer@sstep_encoding.nim
+CC: @mcodetracer_trace_writer@sexec_stream.nim
+CC: @mcodetracer_trace_writer@scbor.nim
+CC: @mcodetracer_trace_writer@svalue_stream.nim
+CC: @mcodetracer_trace_writer@scall_stream.nim
+CC: @mcodetracer_trace_writer@sio_event_stream.nim
+CC: @mcodetracer_trace_writer@sglobal_line_index.nim
+CC: @mcodetracer_ctfs@scompact.nim
+CC: @mcodetracer_trace_writer@snew_trace_reader.nim
+CC: @mcodetracer_trace_writer@smeta_flags_json.nim
+CC: @mcodetracer_trace_writer@ssource_reload_json.nim
+CC: @m..@s..@s..@s..@snix@sstore@s0zd2y1mjrq2labbh1fx2ksnggjlc20c3-nim-unwrapped-2.2.4@snim@slib@spure@scollections@ssets.nim
+CC: @mcodetracer_ctfs@scow_btree.nim
+CC: @mcodetracer_trace_writer@scorrmark_builder.nim
+CC: @mcodetracer_trace_writer@sspan_stream.nim
+CC: @mcodetracer_trace_writer@smulti_stream_writer.nim
+CC: @mcodetracer_trace_writer@sunsigned_json.nim
+CC: @mcodetracer_trace_writer@sstreamed_json.nim
+CC: @mcodetracer_trace_writer@sfull_document_json.nim
+CC: @mnative_decoder.nim
+CC: @mcodetracer_ct_print.nim
+Hint:  [Link]
+Hint: mm: orc; threads: on; opt: speed; options: -d:release
+116357 lines; 15.660s; 273.949MiB peakmem; proj: /home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim; out: /home/user/codetracer-trace-format-nim/ct-print [SuccessX]
+--- end output ---
+exit   : 0
+end    : 2026-12-12T09:24:54Z
+duration: 34s
+
+=== STEP S2-build: just build (cargo build --locked)
+run as : gate (uid 30033) via: su - gate -c 'timeout 3600 bash -l /opt/gate/steps/S2-build.sh'
+cwd    : /home/user/codetracer-solana-recorder
+command: export GITHUB_WORKSPACE=/home/user/codetracer-solana-recorder
+nix develop /nix/store/w4s7bwhwzz2iwnp9qv437ffhzrph9cfj-nix-shell-env --command just build
+HEAD   : 539581e87b4cf2b2dd5b913fc9a6668bbc9c2262  tree b63a6820b73bba75ad3dfe6043b82b09171e9a54
+start  : 2026-12-12T09:25:00Z
+--- output ---
+CodeTracer Solana Recorder dev shell
+cargo build --locked
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded arrayvec v0.7.8
+  Downloaded anstyle-query v1.1.5
+  Downloaded ark-serialize-derive v0.4.2
+  Downloaded ark-serialize v0.4.2
+  Downloaded arrayref v0.3.9
+  Downloaded ark-bn254 v0.4.0
+  Downloaded ark-ff-asm v0.4.2
+  Downloaded ark-bn254 v0.5.0
+  Downloaded ark-serialize v0.5.0
+  Downloaded ark-ff-asm v0.5.0
+  Downloaded ark-ff-macros v0.5.0
+  Downloaded ark-serialize-derive v0.5.0
+  Downloaded base16ct v0.2.0
+  Downloaded anstream v1.0.0
+  Downloaded block-buffer v0.10.4
+  Downloaded block-buffer v0.9.0
+  Downloaded crypto-common v0.2.2
+  Downloaded atomic-waker v1.1.2
+  Downloaded cfg-if v1.0.4
+  Downloaded ciborium-io v0.2.2
+  Downloaded ciborium-ll v0.2.2
+  Downloaded ark-ff-macros v0.4.2
+  Downloaded block-buffer v0.12.1
+  Downloaded cfg_aliases v0.2.2
+  Downloaded cfg_eval v0.1.2
+  Downloaded crunchy v0.2.4
+  Downloaded crypto-common v0.1.7
+  Downloaded curve25519-dalek-derive v0.1.1
+  Downloaded clap_lex v1.1.0
+  Downloaded digest v0.9.0
+  Downloaded darling_macro v0.23.0
+  Downloaded byte-slice-cast v1.2.3
+  Downloaded colorchoice v1.0.5
+  Downloaded cpufeatures v0.3.1
+  Downloaded derivation-path v0.2.0
+  Downloaded cpufeatures v0.2.17
+  Downloaded crypto-mac v0.8.0
+  Downloaded anstyle v1.0.14
+  Downloaded ark-std v0.4.0
+  Downloaded agave-precompiles v4.3.2
+  Downloaded ascii v0.9.3
+  Downloaded base64ct v1.8.3
+  Downloaded num_cpus v1.17.0
+  Downloaded aes-gcm-siv v0.11.1
+  Downloaded agave-reserved-account-keys v4.3.2
+  Downloaded ansi_term v0.12.1
+  Downloaded anstyle-parse v1.0.0
+  Downloaded ark-std v0.5.0
+  Downloaded cipher v0.4.4
+  Downloaded displaydoc v0.2.5
+  Downloaded bs58 v0.5.1
+  Downloaded byteorder v1.5.0
+  Downloaded cmov v0.5.4
+  Downloaded ctutils v0.4.3
+  Downloaded digest v0.11.3
+  Downloaded ahash v0.8.12
+  Downloaded autocfg v1.5.0
+  Downloaded bincode v1.3.3
+  Downloaded ctr v0.9.2
+  Downloaded pin-utils v0.1.0
+  Downloaded potential_utf v0.1.4
+  Downloaded agave-feature-set v4.3.2
+  Downloaded agave-transaction-view v6.1.0
+  Downloaded bitflags v2.11.0
+  Downloaded borsh-derive v1.8.1
+  Downloaded bv v0.11.1
+  Downloaded bytemuck_derive v1.12.1
+  Downloaded ciborium v0.2.2
+  Downloaded clap_derive v4.6.0
+  Downloaded constant_time_eq v0.4.2
+  Downloaded crc32fast v1.5.0
+  Downloaded darling v0.23.0
+  Downloaded deranged v0.5.8
+  Downloaded derivative v2.2.0
+  Downloaded pastey v0.2.3
+  Downloaded ark-ec v0.4.2
+  Downloaded ark-ec v0.5.0
+  Downloaded ark-poly v0.4.2
+  Downloaded base64 v0.22.1
+  Downloaded blstrs v0.7.1
+  Downloaded bytemuck v1.25.2
+  Downloaded cbor4ii v1.2.3
+  Downloaded const-oid v0.9.6
+  Downloaded digest v0.10.7
+  Downloaded num-traits v0.2.19
+  Downloaded rand_xorshift v0.3.0
+  Downloaded allocator-api2 v0.2.21
+  Downloaded ark-ff v0.4.2
+  Downloaded ark-ff v0.5.0
+  Downloaded ark-poly v0.5.0
+  Downloaded bytes v1.12.1
+  Downloaded clap v4.6.0
+  Downloaded cpp_demangle v0.4.5
+  Downloaded miniz_oxide v0.8.9
+  Downloaded memchr v2.8.0
+  Downloaded proc-macro2 v1.0.106
+  Downloaded qstring v0.7.2
+  Downloaded qualifier_attr v0.2.2
+  Downloaded quote v1.0.45
+  Downloaded ref-cast v1.0.25
+  Downloaded bitvec v1.1.1
+  Downloaded blake3 v1.8.7
+  Downloaded borsh v1.8.1
+  Downloaded cc v1.2.58
+  Downloaded chrono v0.4.44
+  Downloaded clap_builder v4.6.0
+  Downloaded combine v3.8.1
+  Downloaded crypto-bigint v0.5.5
+  Downloaded darling_core v0.23.0
+  Downloaded der v0.7.10
+  Downloaded mio v1.2.0
+  Downloaded ryu v1.0.23
+  Downloaded schemars_derive v0.8.22
+  Downloaded curve25519-dalek v4.1.3
+  Downloaded blst v0.3.17
+  Downloaded serde v1.0.229
+  Downloaded serde_core v1.0.229
+  Downloaded sha2 v0.9.9
+  Downloaded curve25519-dalek v3.2.0
+  Downloaded rustls v0.23.37
+  Downloaded serde_bytes v0.11.19
+  Downloaded slab v0.4.12
+  Downloaded socket2 v0.6.3
+  Downloaded simd-adler32 v0.3.9
+  Downloaded signature v2.2.0
+  Downloaded smallvec v1.15.1
+  Downloaded solana-account v4.7.0
+  Downloaded solana-bpf-loader-program v4.3.2
+  Downloaded solana-curve25519 v4.0.1
+  Downloaded solana-epoch-schedule v3.3.0
+  Downloaded solana-get-sysvar v1.0.0
+  Downloaded solana-hash v4.6.0
+  Downloaded solana-hash-512 v1.2.0
+  Downloaded solana-ed25519 v0.2.4
+  Downloaded solana-loader-v4-interface v3.1.0
+  Downloaded solana-precompile-error v3.0.0
+  Downloaded solana-message v4.6.0
+  Downloaded solana-poseidon v4.0.0
+  Downloaded openssl-src v300.6.1+3.6.3
+  Downloaded solana-pubkey v3.0.0
+  Downloaded solana-rent v4.4.0
+  Downloaded solana-runtime-transaction v4.3.2
+  Downloaded solana-serde-varint v3.0.1
+  Downloaded solana-serialize-utils v3.1.2
+  Downloaded solana-sha256-hasher v3.1.0
+  Downloaded solana-sha512-hasher v1.0.1
+  Downloaded solana-short-vec v3.3.0
+  Downloaded solana-system-interface v3.3.0
+  Downloaded solana-system-program v4.3.2
+  Downloaded solana-zk-elgamal-proof-program v4.3.2
+  Downloaded static_assertions v1.1.0
+  Downloaded solana-pubkey v4.3.0
+  Downloaded strsim v0.11.1
+  Downloaded subtle v2.6.1
+  Downloaded syn v1.0.109
+  Downloaded time-macros v0.2.27
+  Downloaded tinystr v0.8.2
+  Downloaded tinyvec v1.13.3
+  Downloaded tokio-native-tls v0.3.1
+  Downloaded typed-arena v2.0.2
+  Downloaded unicode-ident v1.0.24
+  Downloaded universal-hash v0.5.1
+  Downloaded unreachable v1.0.0
+  Downloaded uriparse v0.6.4
+  Downloaded utf8_iter v1.0.4
+  Downloaded typenum v1.20.1
+  Downloaded untrusted v0.9.0
+  Downloaded url v2.5.8
+  Downloaded utf8parse v0.2.2
+  Downloaded uuid v1.23.1
+  Downloaded either v1.15.0
+  Downloaded http-body v1.0.1
+  Downloaded educe v0.6.0
+  Downloaded tokio v1.50.0
+  Downloaded version_check v0.9.5
+  Downloaded ed25519 v1.5.3
+  Downloaded hmac v0.8.1
+  Downloaded tokio-rustls v0.26.4
+  Downloaded eager v0.1.0
+  Downloaded hmac-drbg v0.3.0
+  Downloaded http-body-util v0.1.3
+  Downloaded void v1.0.2
+  Downloaded ecdsa v0.16.9
+  Downloaded ed25519 v2.2.3
+  Downloaded ed25519-dalek v1.0.1
+  Downloaded httparse v1.10.1
+  Downloaded hybrid-array v0.4.15
+  Downloaded hmac v0.12.1
+  Downloaded http v1.4.0
+  Downloaded keccak v0.1.6
+  Downloaded once_cell v1.21.4
+  Downloaded openssl-probe v0.2.1
+  Downloaded vcpkg v0.2.15
+  Downloaded ed25519-dalek v2.2.0
+  Downloaded elliptic-curve v0.13.8
+  Downloaded hkdf v0.12.4
+  Downloaded num-derive v0.4.2
+  Downloaded openssl-macros v0.1.1
+  Downloaded log v0.4.34
+  Downloaded memmap2 v0.9.10
+  Downloaded merlin v3.0.0
+  Downloaded mime v0.3.17
+  Downloaded native-tls v0.2.18
+  Downloaded nom v8.0.0
+  Downloaded num-bigint v0.4.8
+  Downloaded num-conv v0.2.1
+  Downloaded num-integer v0.1.47
+  Downloaded object v0.36.7
+  Downloaded opaque-debug v0.3.1
+  Downloaded openssl v0.10.76
+  Downloaded openssl-sys v0.9.112
+  Downloaded schemars v0.8.22
+  Downloaded sec1 v0.7.3
+  Downloaded solana-bls12-381-syscall v0.1.1
+  Downloaded solana-builtins v4.3.2
+  Downloaded solana-compute-budget-instruction v4.3.2
+  Downloaded solana-compute-budget-interface v3.1.0
+  Downloaded solana-compute-budget-program v4.3.2
+  Downloaded solana-feature-gate-interface v4.0.0
+  Downloaded solana-fee v4.3.2
+  Downloaded solana-fee-calculator v3.3.0
+  Downloaded solana-fee-structure v4.1.0
+  Downloaded solana-instruction v3.5.1
+  Downloaded solana-sanitize v3.0.1
+  Downloaded solana-sdk-ids v3.1.0
+  Downloaded solana-secp256r1-program v3.0.0
+  Downloaded solana-seed-derivable v3.0.0
+  Downloaded solana-svm-callback v4.3.2
+  Downloaded solana-svm-feature-set v4.3.2
+  Downloaded solana-sysvar v4.2.0
+  Downloaded solana-sysvar-id v3.1.0
+  Downloaded solana-transaction v4.3.0
+  Downloaded solana-transaction-context v4.3.2
+  Downloaded spki v0.7.3
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded toml_parser v1.1.5+spec-1.1.0
+  Downloaded time v0.3.47
+  Downloaded toml_edit v0.25.17+spec-1.1.0
+  Downloaded getrandom v0.1.16
+  Downloaded getrandom v0.3.4
+  Downloaded hash32 v0.3.1
+  Downloaded try-lock v0.2.5
+  Downloaded yoke-derive v0.8.1
+  Downloaded hashbrown v0.15.5
+  Downloaded group v0.13.0
+  Downloaded want v0.3.1
+  Downloaded writeable v0.6.2
+  Downloaded wyz v0.5.1
+  Downloaded solana-cpi v3.1.0
+  Downloaded solana-derivation-path v3.0.0
+  Downloaded twox-hash v1.6.3
+  Downloaded zerofrom v0.1.6
+  Downloaded generic-array v0.14.7
+  Downloaded percent-encoding v2.3.2
+  Downloaded pin-project-lite v0.2.17
+  Downloaded pkcs8 v0.10.2
+  Downloaded pkg-config v0.3.32
+  Downloaded rustls-pki-types v1.14.0
+  Downloaded sha2 v0.10.9
+  Downloaded solana-account-info v3.1.1
+  Downloaded solana-borsh v3.0.2
+  Downloaded solana-define-syscall v4.0.1
+  Downloaded solana-define-syscall v5.2.0
+  Downloaded solana-epoch-rewards v3.2.0
+  Downloaded yoke v0.8.1
+  Downloaded getrandom v0.2.17
+  Downloaded paste v1.0.15
+  Downloaded pbkdf2 v0.11.0
+  Downloaded polyval v0.6.2
+  Downloaded solana-bn254 v3.2.1
+  Downloaded solana-ed25519-program v3.0.0
+  Downloaded wincode-derive v0.5.1
+  Downloaded half v2.7.1
+  Downloaded schemars v0.9.0
+  Downloaded hashbrown v0.12.3
+  Downloaded hashbrown v0.13.2
+  Downloaded schemars v1.2.1
+  Downloaded zerocopy-derive v0.8.48
+  Downloaded serde_with_macros v3.18.0
+  Downloaded wincode v0.6.3
+  Downloaded winnow v1.0.4
+  Downloaded zerocopy v0.8.48
+  Downloaded getrandom v0.4.2
+  Downloaded gimli v0.31.1
+  Downloaded h2 v0.4.13
+  Downloaded hashbrown v0.17.1
+  Downloaded signature v1.6.4
+  Downloaded solana-sdk-macro v3.0.1
+  Downloaded solana-secp256k1-program v3.0.1
+  Downloaded solana-signature v3.5.2
+  Downloaded zerofrom-derive v0.1.6
+  Downloaded zerotrie v0.2.3
+  Downloaded ff v0.13.1
+  Downloaded flate2 v1.1.9
+  Downloaded solana-transaction-error v3.4.0
+  Downloaded solana-zk-elgamal-proof-interface v0.1.3
+  Downloaded tower-layer v0.3.3
+  Downloaded tower-service v0.3.3
+  Downloaded tracing-core v0.1.36
+  Downloaded zeroize v1.8.2
+  Downloaded zeroize_derive v1.5.0
+  Downloaded zerovec-derive v0.11.2
+  Downloaded zmij v1.0.21
+  Downloaded adler2 v2.0.1
+  Downloaded aead v0.5.2
+  Downloaded aes v0.8.4
+  Downloaded enum-iterator v2.3.0
+  Downloaded enum-iterator-derive v1.5.0
+  Downloaded enum-ordinalize v4.4.2
+  Downloaded enum-ordinalize-derive v4.4.2
+  Downloaded equivalent v1.0.2
+  Downloaded eyre v0.6.12
+  Downloaded fallible-iterator v0.3.0
+  Downloaded feature-probe v0.1.1
+  Downloaded find-msvc-tools v0.1.9
+  Downloaded five8_const v1.0.0
+  Downloaded five8_core v1.0.0
+  Downloaded solana-clock v4.0.0
+  Downloaded solana-compute-budget v4.3.2
+  Downloaded solana-instruction v4.0.0
+  Downloaded solana-instruction-error v2.5.0
+  Downloaded solana-instructions-sysvar v4.0.0
+  Downloaded solana-keccak-hasher v3.1.0
+  Downloaded solana-keypair v3.1.2
+  Downloaded solana-secp256k1-recover v3.3.0
+  Downloaded solana-seed-phrase v3.0.0
+  Downloaded solana-svm-timings v4.3.2
+  Downloaded solana-syscalls v4.3.2
+  Downloaded solana-vote-interface v6.1.0
+  Downloaded solana-vote-program v4.3.2
+  Downloaded solana-wincode-varint v1.1.0
+  Downloaded sync_wrapper v1.0.2
+  Downloaded thiserror-impl v1.0.69
+  Downloaded zerovec v0.11.5
+  Downloaded addr2line v0.24.2
+  Downloaded five8 v1.0.0
+  Downloaded foreign-types v0.3.2
+  Downloaded solana-svm-measure v4.3.2
+  Downloaded toml_datetime v1.1.2+spec-1.1.0
+  Downloaded tracing v0.1.44
+  Downloaded futures-channel v0.3.32
+  Downloaded syn v3.0.9
+  Downloaded zstd-sys v2.0.16+zstd.1.5.7
+  Downloaded libsecp256k1 v0.7.2
+  Downloaded proc-macro-crate v3.5.0
+  Downloaded solana-loader-v3-interface v7.0.0
+  Downloaded encoding_rs v0.8.35
+  Downloaded futures-task v0.3.32
+  Downloaded futures-util v0.3.32
+  Downloaded iana-time-zone v0.1.65
+  Downloaded ident_case v1.0.1
+  Downloaded idna_adapter v1.2.1
+  Downloaded indenter v0.3.4
+  Downloaded solana-zk-sdk-pod v0.1.2
+  Downloaded solana-zk-token-proof-program v4.3.2
+  Downloaded threadpool v1.8.1
+  Downloaded fnv v1.0.7
+  Downloaded hyper-rustls v0.27.7
+  Downloaded icu_collections v2.1.1
+  Downloaded icu_properties v2.1.2
+  Downloaded k256 v0.13.4
+  Downloaded litemap v0.8.1
+  Downloaded pairing v0.23.0
+  Downloaded powerfmt v0.2.0
+  Downloaded ppv-lite86 v0.2.21
+  Downloaded radium v0.7.0
+  Downloaded rand v0.7.3
+  Downloaded rand v0.8.8
+  Downloaded rand_chacha v0.3.1
+  Downloaded solana-blake3-hasher v3.1.0
+  Downloaded solana-bls-signatures v3.4.0
+  Downloaded solana-builtins-default-costs v4.3.2
+  Downloaded solana-clock v3.2.1
+  Downloaded tokio-util v0.7.18
+  Downloaded idna v1.1.0
+  Downloaded rand v0.9.5
+  Downloaded icu_properties_data v2.1.2
+  Downloaded solana-last-restart-slot v3.2.0
+  Downloaded solana-sbpf v0.23.0
+  Downloaded light-poseidon v0.4.1
+  Downloaded time-core v0.1.8
+  Downloaded hyper-tls v0.6.0
+  Downloaded icu_locale_core v2.1.1
+  Downloaded icu_normalizer v2.1.1
+  Downloaded lazy_static v1.5.1
+  Downloaded rand_core v0.6.4
+  Downloaded rand_core v0.9.5
+  Downloaded funty v2.0.0
+  Downloaded futures-io v0.3.32
+  Downloaded hyper-util v0.1.20
+  Downloaded icu_normalizer_data v2.1.1
+  Downloaded icu_provider v2.1.1
+  Downloaded rand_chacha v0.9.0
+  Downloaded foldhash v0.1.5
+  Downloaded rand_chacha v0.2.2
+  Downloaded ref-cast-impl v1.0.25
+  Downloaded inout v0.1.4
+  Downloaded is_terminal_polyfill v1.70.2
+  Downloaded litesvm v0.18.1
+  Downloaded rand_core v0.10.1
+  Downloaded solana-nullable v1.3.0
+  Downloaded solana-svm-transaction v5.0.0
+  Downloaded tap v1.0.1
+  Downloaded thiserror v1.0.69
+  Downloaded thiserror-impl v2.0.21
+  Downloaded form_urlencoded v1.2.2
+  Downloaded indexmap v1.9.3
+  Downloaded libsecp256k1-gen-ecmult v0.3.0
+  Downloaded itoa v1.0.18
+  Downloaded solana-signer v3.0.1
+  Downloaded itertools v0.10.5
+  Downloaded semver v1.0.27
+  Downloaded foreign-types-shared v0.1.1
+  Downloaded futures-sink v0.3.32
+  Downloaded rand_core v0.5.1
+  Downloaded solana-loader-v3-interface v8.1.1
+  Downloaded solana-nonce-account v4.3.0
+  Downloaded futures-core v0.3.32
+  Downloaded hex v0.4.3
+  Downloaded jobserver v0.1.34
+  Downloaded serde_repr v0.1.20
+  Downloaded solana-msg v3.1.0
+  Downloaded solana-nonce v3.3.0
+  Downloaded solana-packet v4.3.0
+  Downloaded synstructure v0.13.2
+  Downloaded dyn-clone v1.0.20
+  Downloaded libsecp256k1-core v0.3.0
+  Downloaded solana-native-token v3.0.0
+  Downloaded solana-slot-hashes v3.2.0
+  Downloaded heck v0.5.0
+  Downloaded ipnet v2.12.0
+  Downloaded indexmap v2.14.2
+  Downloaded itertools v0.14.0
+  Downloaded rustc-demangle v0.1.27
+  Downloaded rand v0.10.3
+  Downloaded hyper v1.8.1
+  Downloaded iri-string v0.7.11
+  Downloaded itertools v0.13.0
+  Downloaded itertools v0.15.0
+  Downloaded syn v2.0.117
+  Downloaded libc v0.2.183
+  Downloaded solana-zk-sdk v7.0.1
+  Downloaded solana-address v2.7.0
+  Downloaded rfc6979 v0.4.0
+  Downloaded sha2-const-stable v0.1.0
+  Downloaded solana-program-error v3.0.1
+  Downloaded rustc_version v0.4.1
+  Downloaded rustls-webpki v0.103.10
+  Downloaded reqwest v0.12.28
+  Downloaded solana-program-entrypoint v3.1.1
+  Downloaded thiserror v2.0.21
+  Downloaded tower v0.5.3
+  Downloaded tower-http v0.6.8
+  Downloaded serde_derive v1.0.229
+  Downloaded solana-bincode v3.1.0
+  Downloaded light-poseidon v0.2.0
+  Downloaded solana-slot-history v3.2.0
+  Downloaded solana-stake-history v1.1.0
+  Downloaded libsecp256k1-gen-genmult v0.3.0
+  Downloaded shlex v1.3.0
+  Downloaded solana-address v1.1.0
+  Downloaded solana-address-lookup-table-interface v3.2.0
+  Downloaded sha2 v0.11.1
+  Downloaded solana-program-memory v3.1.0
+  Downloaded solana-stable-layout v3.0.1
+  Downloaded serde_urlencoded v0.7.1
+  Downloaded solana-atomic-u64 v3.0.1
+  Downloaded solana-big-mod-exp v4.0.0
+  Downloaded serde_derive_internals v0.29.1
+  Downloaded solana-svm-log-collector v4.3.2
+  Downloaded solana-svm-type-overrides v4.3.2
+  Downloaded ruzstd v0.7.3
+  Downloaded solana-program-runtime v4.3.2
+  Downloaded serde_json v1.0.154
+  Downloaded solana-sbpf v0.19.0
+  Downloaded serde_with v3.18.0
+  Downloaded sha3 v0.10.9
+  Downloaded ring v0.17.14
+   Compiling proc-macro2 v1.0.106
+   Compiling unicode-ident v1.0.24
+   Compiling quote v1.0.45
+   Compiling libc v0.2.183
+   Compiling cfg-if v1.0.4
+   Compiling version_check v0.9.5
+   Compiling typenum v1.20.1
+   Compiling generic-array v0.14.7
+   Compiling subtle v2.6.1
+   Compiling syn v2.0.117
+   Compiling syn v3.0.9
+   Compiling getrandom v0.2.17
+   Compiling zerocopy v0.8.48
+   Compiling rand_core v0.6.4
+   Compiling const-oid v0.9.6
+   Compiling serde_core v1.0.229
+   Compiling serde v1.0.229
+   Compiling strsim v0.11.1
+   Compiling thiserror v2.0.21
+   Compiling ident_case v1.0.1
+   Compiling getrandom v0.3.4
+   Compiling cpufeatures v0.2.17
+   Compiling autocfg v1.5.0
+   Compiling feature-probe v0.1.1
+   Compiling bv v0.11.1
+   Compiling wincode v0.6.3
+   Compiling darling_core v0.23.0
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling zeroize_derive v1.5.0
+   Compiling zerocopy-derive v0.8.48
+   Compiling zeroize v1.8.2
+   Compiling darling_macro v0.23.0
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling darling v0.23.0
+   Compiling semver v1.0.27
+   Compiling digest v0.10.7
+   Compiling wincode-derive v0.5.1
+   Compiling rustc_version v0.4.1
+   Compiling pastey v0.2.3
+   Compiling bytemuck_derive v1.12.1
+   Compiling five8_core v1.0.0
+   Compiling sha2 v0.10.9
+   Compiling solana-sanitize v3.0.1
+   Compiling five8 v1.0.0
+   Compiling curve25519-dalek-derive v0.1.1
+   Compiling bytemuck v1.25.2
+   Compiling num-traits v0.2.19
+   Compiling curve25519-dalek v4.1.3
+   Compiling rand_core v0.9.5
+   Compiling solana-program-error v3.0.1
+   Compiling five8_const v1.0.0
+   Compiling solana-hash v4.6.0
+   Compiling solana-atomic-u64 v3.0.1
+   Compiling sha2-const-stable v0.1.0
+   Compiling ppv-lite86 v0.2.21
+   Compiling solana-sha256-hasher v3.1.0
+   Compiling solana-instruction-error v2.5.0
+   Compiling equivalent v1.0.2
+   Compiling jobserver v0.1.34
+   Compiling find-msvc-tools v0.1.9
+   Compiling rand_chacha v0.9.0
+   Compiling shlex v1.3.0
+   Compiling rand v0.9.5
+   Compiling cc v1.2.58
+   Compiling rand_chacha v0.3.1
+   Compiling bincode v1.3.3
+   Compiling solana-address v2.7.0
+   Compiling rand v0.8.8
+   Compiling once_cell v1.21.4
+   Compiling solana-pubkey v4.3.0
+   Compiling solana-sdk-ids v3.1.0
+   Compiling solana-instruction v4.0.0
+   Compiling solana-sysvar-id v3.1.0
+   Compiling solana-instruction v3.5.1
+   Compiling solana-get-sysvar v1.0.0
+   Compiling hybrid-array v0.4.15
+   Compiling allocator-api2 v0.2.21
+   Compiling foldhash v0.1.5
+   Compiling either v1.15.0
+   Compiling bs58 v0.5.1
+   Compiling hashbrown v0.15.5
+   Compiling cmov v0.5.4
+   Compiling getrandom v0.4.2
+   Compiling solana-sdk-macro v3.0.1
+   Compiling ctutils v0.4.3
+   Compiling block-buffer v0.12.1
+   Compiling crypto-common v0.2.2
+   Compiling signature v2.2.0
+   Compiling memchr v2.8.0
+   Compiling rand_core v0.10.1
+   Compiling cpufeatures v0.3.1
+   Compiling base64 v0.22.1
+   Compiling arrayvec v0.7.8
+   Compiling ed25519 v2.2.3
+   Compiling digest v0.11.3
+   Compiling solana-ed25519 v0.2.4
+   Compiling log v0.4.34
+   Compiling sha2 v0.11.1
+   Compiling rand v0.10.3
+   Compiling solana-transaction-error v3.4.0
+   Compiling bitflags v2.11.0
+   Compiling ahash v0.8.12
+   Compiling solana-epoch-schedule v3.3.0
+   Compiling solana-clock v4.0.0
+   Compiling solana-program-memory v3.1.0
+   Compiling byteorder v1.5.0
+   Compiling lazy_static v1.5.1
+   Compiling solana-clock v3.2.1
+   Compiling solana-account-info v3.1.1
+   Compiling blake3 v1.8.7
+   Compiling hmac v0.12.1
+   Compiling constant_time_eq v0.4.2
+   Compiling solana-fee-calculator v3.3.0
+   Compiling solana-rent v4.4.0
+   Compiling solana-signature v3.5.2
+   Compiling solana-signer v3.0.1
+   Compiling solana-slot-hashes v3.2.0
+   Compiling solana-short-vec v3.3.0
+   Compiling num-integer v0.1.47
+   Compiling solana-define-syscall v4.0.1
+   Compiling itoa v1.0.18
+   Compiling radium v0.7.0
+   Compiling solana-program-entrypoint v3.1.1
+   Compiling num-bigint v0.4.8
+   Compiling solana-stake-history v1.1.0
+   Compiling solana-epoch-rewards v3.2.0
+   Compiling solana-last-restart-slot v3.2.0
+   Compiling solana-slot-history v3.2.0
+   Compiling serde_bytes v0.11.19
+   Compiling tap v1.0.1
+   Compiling wyz v0.5.1
+   Compiling solana-sysvar v4.2.0
+   Compiling solana-message v4.6.0
+   Compiling pkg-config v0.3.32
+   Compiling paste v1.0.15
+   Compiling void v1.0.2
+   Compiling funty v2.0.0
+   Compiling unreachable v1.0.0
+   Compiling solana-account v4.7.0
+   Compiling synstructure v0.13.2
+   Compiling bitvec v1.1.1
+   Compiling solana-msg v3.1.0
+   Compiling syn v1.0.109
+   Compiling solana-svm-feature-set v4.3.2
+   Compiling hashbrown v0.17.1
+   Compiling ascii v0.9.3
+   Compiling rustc-demangle v0.1.27
+   Compiling combine v3.8.1
+   Compiling indexmap v2.14.2
+   Compiling solana-system-interface v3.3.0
+   Compiling ff v0.13.1
+   Compiling solana-transaction v4.3.0
+   Compiling hash32 v0.3.1
+   Compiling solana-serialize-utils v3.1.2
+   Compiling rand_xorshift v0.3.0
+   Compiling bytes v1.12.1
+   Compiling stable_deref_trait v1.2.1
+   Compiling group v0.13.0
+   Compiling solana-svm-transaction v5.0.0
+   Compiling zerofrom-derive v0.1.6
+   Compiling solana-precompile-error v3.0.0
+   Compiling enum-iterator-derive v1.5.0
+   Compiling zerofrom v0.1.6
+   Compiling solana-sbpf v0.23.0
+   Compiling solana-instructions-sysvar v4.0.0
+   Compiling enum-iterator v2.3.0
+   Compiling yoke-derive v0.8.1
+   Compiling itertools v0.14.0
+   Compiling solana-fee-structure v4.1.0
+   Compiling eager v0.1.0
+   Compiling crunchy v0.2.4
+   Compiling solana-transaction-context v4.3.2
+   Compiling solana-svm-timings v4.3.2
+   Compiling yoke v0.8.1
+   Compiling solana-svm-callback v4.3.2
+   Compiling solana-loader-v3-interface v7.0.0
+   Compiling solana-svm-log-collector v4.3.2
+   Compiling solana-stable-layout v3.0.1
+   Compiling openssl-src v300.6.1+3.6.3
+   Compiling solana-svm-type-overrides v4.3.2
+   Compiling pbkdf2 v0.11.0
+   Compiling der v0.7.10
+   Compiling enum-ordinalize-derive v4.4.2
+   Compiling solana-svm-measure v4.3.2
+   Compiling vcpkg v0.2.15
+   Compiling zmij v1.0.21
+   Compiling pin-project-lite v0.2.17
+   Compiling percent-encoding v2.3.2
+   Compiling openssl-sys v0.9.112
+   Compiling enum-ordinalize v4.4.2
+   Compiling solana-program-runtime v4.3.2
+   Compiling solana-seed-phrase v3.0.0
+   Compiling ark-std v0.5.0
+   Compiling digest v0.9.0
+   Compiling ark-serialize-derive v0.5.0
+   Compiling zerovec-derive v0.11.2
+   Compiling serde_json v1.0.154
+   Compiling opaque-debug v0.3.1
+   Compiling fnv v1.0.7
+   Compiling futures-core v0.3.32
+   Compiling ark-serialize v0.5.0
+   Compiling educe v0.6.0
+   Compiling zerovec v0.11.5
+   Compiling spki v0.7.3
+   Compiling ark-serialize-derive v0.4.2
+   Compiling ark-ff-macros v0.5.0
+   Compiling itertools v0.13.0
+   Compiling ark-std v0.4.0
+   Compiling displaydoc v0.2.5
+   Compiling ark-ff-asm v0.5.0
+   Compiling base16ct v0.2.0
+   Compiling keccak v0.1.6
+   Compiling libsecp256k1-core v0.3.0
+   Compiling ark-ff v0.5.0
+   Compiling sec1 v0.7.3
+   Compiling ark-serialize v0.4.2
+   Compiling pkcs8 v0.10.2
+   Compiling ark-ff-asm v0.4.2
+   Compiling ark-ff-macros v0.4.2
+   Compiling derivative v2.2.0
+   Compiling ed25519-dalek v2.2.0
+   Compiling itertools v0.10.5
+   Compiling blst v0.3.17
+   Compiling crypto-bigint v0.5.5
+   Compiling socket2 v0.6.3
+   Compiling num_cpus v1.17.0
+   Compiling mio v1.2.0
+   Compiling futures-sink v0.3.32
+   Compiling winnow v1.0.4
+   Compiling elliptic-curve v0.13.8
+   Compiling tokio v1.50.0
+   Compiling threadpool v1.8.1
+   Compiling toml_parser v1.1.5+spec-1.1.0
+   Compiling ark-ff v0.4.2
+   Compiling ark-poly v0.5.0
+   Compiling solana-keypair v3.1.2
+   Compiling sha3 v0.10.9
+   Compiling rfc6979 v0.4.0
+   Compiling hashbrown v0.13.2
+   Compiling num-derive v0.4.2
+   Compiling smallvec v1.15.1
+   Compiling foreign-types-shared v0.1.1
+   Compiling thiserror v1.0.69
+   Compiling openssl v0.10.76
+   Compiling getrandom v0.1.16
+   Compiling toml_datetime v1.1.2+spec-1.1.0
+   Compiling foreign-types v0.3.2
+   Compiling toml_edit v0.25.17+spec-1.1.0
+   Compiling ark-poly v0.4.2
+   Compiling ecdsa v0.16.9
+   Compiling agave-feature-set v4.3.2
+   Compiling ark-ec v0.5.0
+   Compiling libsecp256k1-gen-ecmult v0.3.0
+   Compiling libsecp256k1-gen-genmult v0.3.0
+   Compiling tinystr v0.8.2
+   Compiling http v1.4.0
+   Compiling pairing v0.23.0
+   Compiling serde_with_macros v3.18.0
+   Compiling block-buffer v0.9.0
+   Compiling inout v0.1.4
+   Compiling crypto-mac v0.8.0
+   Compiling thiserror-impl v1.0.69
+   Compiling openssl-macros v0.1.1
+   Compiling byte-slice-cast v1.2.3
+   Compiling litemap v0.8.1
+   Compiling cfg_aliases v0.2.2
+   Compiling writeable v0.6.2
+   Compiling slab v0.4.12
+   Compiling icu_locale_core v2.1.1
+   Compiling serde_with v3.18.0
+   Compiling borsh v1.8.1
+   Compiling blstrs v0.7.1
+   Compiling hmac v0.8.1
+   Compiling cipher v0.4.4
+   Compiling sha2 v0.9.9
+   Compiling ark-bn254 v0.5.0
+   Compiling libsecp256k1 v0.7.2
+   Compiling ark-ec v0.4.2
+   Compiling proc-macro-crate v3.5.0
+   Compiling k256 v0.13.4
+   Compiling zerotrie v0.2.3
+   Compiling potential_utf v0.1.4
+   Compiling solana-packet v4.3.0
+   Compiling icu_properties_data v2.1.2
+   Compiling icu_normalizer_data v2.1.1
+   Compiling ark-bn254 v0.4.0
+   Compiling icu_collections v2.1.1
+   Compiling icu_provider v2.1.1
+   Compiling rand_core v0.5.1
+   Compiling borsh-derive v1.8.1
+   Compiling hmac-drbg v0.3.0
+   Compiling http-body v1.0.1
+   Compiling uriparse v0.6.4
+   Compiling qstring v0.7.2
+   Compiling tracing-core v0.1.36
+   Compiling universal-hash v0.5.1
+   Compiling httparse v1.10.1
+   Compiling futures-task v0.3.32
+   Compiling futures-io v0.3.32
+   Compiling solana-nullable v1.3.0
+   Compiling arrayref v0.3.9
+   Compiling derivation-path v0.2.0
+   Compiling solana-derivation-path v3.0.0
+   Compiling solana-zk-sdk-pod v0.1.2
+   Compiling futures-util v0.3.32
+   Compiling tracing v0.1.44
+   Compiling polyval v0.6.2
+   Compiling light-poseidon v0.2.0
+   Compiling light-poseidon v0.4.1
+   Compiling ctr v0.9.2
+   Compiling aes v0.8.4
+   Compiling tokio-util v0.7.18
+   Compiling solana-keccak-hasher v3.1.0
+   Compiling solana-bincode v3.1.0
+   Compiling aead v0.5.2
+   Compiling cfg_eval v0.1.2
+   Compiling tower-service v0.3.3
+   Compiling native-tls v0.2.18
+   Compiling atomic-waker v1.1.2
+   Compiling solana-hash-512 v1.2.0
+   Compiling crc32fast v1.5.0
+   Compiling try-lock v0.2.5
+   Compiling solana-sha512-hasher v1.0.1
+   Compiling want v0.3.1
+   Compiling h2 v0.4.13
+   Compiling aes-gcm-siv v0.11.1
+   Compiling solana-poseidon v4.0.0
+   Compiling icu_properties v2.1.2
+   Compiling icu_normalizer v2.1.1
+   Compiling solana-zk-elgamal-proof-interface v0.1.3
+   Compiling solana-seed-derivable v3.0.0
+   Compiling rand_chacha v0.2.2
+   Compiling solana-secp256k1-recover v3.3.0
+   Compiling solana-bn254 v3.2.1
+   Compiling solana-bls12-381-syscall v0.1.1
+   Compiling futures-channel v0.3.32
+   Compiling merlin v3.0.0
+   Compiling zstd-sys v2.0.16+zstd.1.5.7
+   Compiling solana-big-mod-exp v4.0.0
+   Compiling solana-blake3-hasher v3.1.0
+   Compiling solana-nonce v3.3.0
+   Compiling hkdf v0.12.4
+   Compiling solana-cpi v3.1.0
+   Compiling solana-curve25519 v4.0.1
+   Compiling solana-wincode-varint v1.1.0
+   Compiling solana-serde-varint v3.0.1
+   Compiling serde_derive_internals v0.29.1
+   Compiling simd-adler32 v0.3.9
+   Compiling signature v1.6.4
+   Compiling schemars v0.8.22
+   Compiling utf8parse v0.2.2
+   Compiling static_assertions v1.1.0
+   Compiling adler2 v2.0.1
+   Compiling solana-define-syscall v5.2.0
+   Compiling pin-utils v0.1.0
+   Compiling openssl-probe v0.2.1
+   Compiling hyper v1.8.1
+   Compiling solana-syscalls v4.3.2
+   Compiling miniz_oxide v0.8.9
+   Compiling schemars_derive v0.8.22
+   Compiling twox-hash v1.6.3
+   Compiling anstyle-parse v1.0.0
+   Compiling ed25519 v1.5.3
+   Compiling solana-vote-interface v6.1.0
+   Compiling solana-zk-sdk v7.0.1
+   Compiling solana-nonce-account v4.3.0
+   Compiling rand v0.7.3
+   Compiling idna_adapter v1.2.1
+   Compiling solana-bls-signatures v3.4.0
+   Compiling solana-borsh v3.0.2
+   Compiling solana-compute-budget-interface v3.1.0
+   Compiling curve25519-dalek v3.2.0
+   Compiling solana-builtins-default-costs v4.3.2
+   Compiling solana-compute-budget v4.3.2
+   Compiling sync_wrapper v1.0.2
+   Compiling form_urlencoded v1.2.2
+   Compiling solana-address v1.1.0
+   Compiling half v2.7.1
+   Compiling qualifier_attr v0.2.2
+   Compiling ciborium-io v0.2.2
+   Compiling cpp_demangle v0.4.5
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling utf8_iter v1.0.4
+   Compiling anstyle v1.0.14
+   Compiling anstyle-query v1.1.5
+   Compiling object v0.36.7
+   Compiling tower-layer v0.3.3
+   Compiling colorchoice v1.0.5
+   Compiling dyn-clone v1.0.20
+   Compiling ipnet v2.12.0
+   Compiling hyper-util v0.1.20
+   Compiling anstream v1.0.0
+   Compiling tower v0.5.3
+   Compiling solana-bpf-loader-program v4.3.2
+   Compiling idna v1.1.0
+   Compiling ciborium-ll v0.2.2
+   Compiling solana-pubkey v3.0.0
+   Compiling ed25519-dalek v1.0.1
+   Compiling solana-compute-budget-instruction v4.3.2
+   Compiling solana-vote-program v4.3.2
+   Compiling flate2 v1.1.9
+   Compiling solana-system-program v4.3.2
+   Compiling solana-zk-elgamal-proof-program v4.3.2
+   Compiling ruzstd v0.7.3
+   Compiling http-body-util v0.1.3
+   Compiling agave-transaction-view v6.1.0
+   Compiling solana-secp256k1-program v3.0.1
+   Compiling solana-zk-token-proof-program v4.3.2
+   Compiling solana-compute-budget-program v4.3.2
+   Compiling uuid v1.23.1
+   Compiling solana-ed25519-program v3.0.0
+   Compiling serde_repr v0.1.20
+   Compiling eyre v0.6.12
+   Compiling fallible-iterator v0.3.0
+   Compiling ryu v1.0.23
+   Compiling codetracer_trace_writer_nim v0.1.0 (/home/user/codetracer-trace-format/codetracer_trace_writer_nim)
+   Compiling iri-string v0.7.11
+   Compiling heck v0.5.0
+   Compiling clap_lex v1.1.0
+   Compiling clap_derive v4.6.0
+   Compiling clap_builder v4.6.0
+   Compiling tower-http v0.6.8
+   Compiling gimli v0.31.1
+   Compiling serde_urlencoded v0.7.1
+   Compiling codetracer_trace_types v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_types)
+   Compiling solana-builtins v4.3.2
+   Compiling solana-runtime-transaction v4.3.2
+   Compiling solana-loader-v4-interface v3.1.0
+   Compiling ciborium v0.2.2
+   Compiling url v2.5.8
+   Compiling agave-reserved-account-keys v4.3.2
+   Compiling solana-fee v4.3.2
+   Compiling solana-loader-v3-interface v8.1.1
+   Compiling solana-feature-gate-interface v4.0.0
+   Compiling solana-address-lookup-table-interface v3.2.0
+   Compiling nom v8.0.0
+   Compiling itertools v0.15.0
+   Compiling cbor4ii v1.2.3
+   Compiling rustls-pki-types v1.14.0
+   Compiling memmap2 v0.9.10
+   Compiling encoding_rs v0.8.35
+   Compiling indenter v0.3.4
+   Compiling hex v0.4.3
+   Compiling ansi_term v0.12.1
+   Compiling mime v0.3.17
+   Compiling typed-arena v2.0.2
+   Compiling solana-native-token v3.0.0
+   Compiling addr2line v0.24.2
+   Compiling clap v4.6.0
+   Compiling solana-sbpf v0.19.0
+   Compiling solana-secp256r1-program v3.0.0
+   Compiling agave-precompiles v4.3.2
+   Compiling tokio-native-tls v0.3.1
+   Compiling litesvm v0.18.1
+   Compiling hyper-tls v0.6.0
+   Compiling reqwest v0.12.28
+   Compiling codetracer-solana-recorder v0.1.0 (/home/user/codetracer-solana-recorder)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3m 14s
+--- end output ---
+exit   : 0
+end    : 2026-12-12T09:28:14Z
+duration: 194s
+
+=== STEP S3-lint: just lint (CI: Lint) = cargo fmt --check; cargo clippy --locked --all-targets -- -D warnings; bash tests/verify-cli-convention-no-silent-skip.sh
+run as : gate (uid 30033) via: su - gate -c 'timeout 3600 bash -l /opt/gate/steps/S3-lint.sh'
+cwd    : /home/user/codetracer-solana-recorder
+command: export GITHUB_WORKSPACE=/home/user/codetracer-solana-recorder
+nix develop /nix/store/w4s7bwhwzz2iwnp9qv437ffhzrph9cfj-nix-shell-env --command just lint
+HEAD   : 539581e87b4cf2b2dd5b913fc9a6668bbc9c2262  tree b63a6820b73bba75ad3dfe6043b82b09171e9a54
+start  : 2026-12-12T09:28:27Z
+--- output ---
+CodeTracer Solana Recorder dev shell
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+ Downloading crates ...
+  Downloaded errno v0.3.14
+  Downloaded zstd v0.13.3
+  Downloaded urlencoding v2.1.3
+  Downloaded embedded-io v0.7.1
+  Downloaded capnpc v0.24.1
+  Downloaded fastrand v2.3.0
+  Downloaded webpki-roots v0.26.11
+  Downloaded tempfile v3.27.0
+  Downloaded fscommon v0.1.1
+  Downloaded zeekstd v0.6.2
+  Downloaded zstd-safe v7.3.0
+  Downloaded ureq v2.12.1
+  Downloaded capnp v0.24.1
+  Downloaded webpki-roots v1.0.9
+  Downloaded rustix v1.1.4
+  Downloaded linux-raw-sys v0.12.1
+    Checking cfg-if v1.0.4
+    Checking libc v0.2.183
+    Checking typenum v1.20.1
+    Checking zeroize v1.8.2
+    Checking subtle v2.6.1
+    Checking zerocopy v0.8.48
+    Checking const-oid v0.9.6
+    Checking serde_core v1.0.229
+    Checking getrandom v0.2.17
+    Checking rand_core v0.6.4
+    Checking generic-array v0.14.7
+   Compiling strsim v0.11.1
+    Checking crypto-common v0.1.7
+    Checking block-buffer v0.10.4
+   Compiling darling_core v0.23.0
+    Checking digest v0.10.7
+    Checking cpufeatures v0.2.17
+    Checking thiserror v2.0.21
+    Checking getrandom v0.3.4
+    Checking sha2 v0.10.9
+    Checking serde v1.0.229
+    Checking bytemuck v1.25.2
+    Checking five8_core v1.0.0
+    Checking solana-sanitize v3.0.1
+    Checking bv v0.11.1
+    Checking num-traits v0.2.19
+    Checking five8 v1.0.0
+    Checking rand_core v0.9.5
+    Checking solana-program-error v3.0.1
+    Checking curve25519-dalek v4.1.3
+    Checking five8_const v1.0.0
+    Checking sha2-const-stable v0.1.0
+    Checking solana-atomic-u64 v3.0.1
+    Checking ppv-lite86 v0.2.21
+    Checking rand_chacha v0.9.0
+    Checking solana-instruction-error v2.5.0
+    Checking rand v0.9.5
+    Checking rand_chacha v0.3.1
+   Compiling jobserver v0.1.34
+    Checking rand v0.8.8
+   Compiling darling_macro v0.23.0
+   Compiling cc v1.2.58
+    Checking once_cell v1.21.4
+    Checking bincode v1.3.3
+    Checking equivalent v1.0.2
+    Checking memchr v2.8.0
+   Compiling darling v0.23.0
+   Compiling wincode-derive v0.5.1
+    Checking rand_core v0.10.1
+    Checking base64 v0.22.1
+    Checking getrandom v0.4.2
+    Checking hybrid-array v0.4.15
+    Checking either v1.15.0
+    Checking foldhash v0.1.5
+    Checking allocator-api2 v0.2.21
+    Checking log v0.4.34
+    Checking hashbrown v0.15.5
+    Checking cmov v0.5.4
+    Checking ctutils v0.4.3
+    Checking block-buffer v0.12.1
+    Checking crypto-common v0.2.2
+    Checking signature v2.2.0
+    Checking cpufeatures v0.3.1
+    Checking arrayvec v0.7.8
+    Checking ed25519 v2.2.3
+    Checking rand v0.10.3
+    Checking bitflags v2.11.0
+    Checking solana-transaction-error v3.4.0
+    Checking itoa v1.0.18
+    Checking lazy_static v1.5.1
+    Checking byteorder v1.5.0
+    Checking solana-program-memory v3.1.0
+    Checking ahash v0.8.12
+    Checking digest v0.11.3
+   Compiling blake3 v1.8.7
+    Checking hmac v0.12.1
+    Checking sha2 v0.11.1
+    Checking constant_time_eq v0.4.2
+    Checking num-integer v0.1.47
+    Checking wincode v0.6.3
+    Checking solana-define-syscall v4.0.1
+    Checking stable_deref_trait v1.2.1
+    Checking num-bigint v0.4.8
+    Checking solana-ed25519 v0.2.4
+    Checking serde_bytes v0.11.19
+    Checking tap v1.0.1
+    Checking zerofrom v0.1.6
+    Checking wyz v0.5.1
+    Checking radium v0.7.0
+    Checking funty v2.0.0
+    Checking void v1.0.2
+    Checking yoke v0.8.1
+    Checking unreachable v1.0.0
+    Checking percent-encoding v2.3.2
+    Checking solana-hash v4.6.0
+    Checking solana-signature v3.5.2
+    Checking solana-fee-calculator v3.3.0
+    Checking solana-sha256-hasher v3.1.0
+    Checking solana-short-vec v3.3.0
+    Checking bitvec v1.1.1
+    Checking solana-msg v3.1.0
+    Checking solana-address v2.7.0
+    Checking rustc-demangle v0.1.27
+    Checking ascii v0.9.3
+    Checking solana-pubkey v4.3.0
+    Checking solana-sdk-ids v3.1.0
+    Checking solana-instruction v4.0.0
+    Checking solana-get-sysvar v1.0.0
+    Checking solana-sysvar-id v3.1.0
+    Checking solana-signer v3.0.1
+    Checking solana-epoch-schedule v3.3.0
+    Checking solana-instruction v3.5.1
+    Checking solana-clock v4.0.0
+    Checking solana-account-info v3.1.1
+    Checking solana-rent v4.4.0
+    Checking solana-slot-hashes v3.2.0
+    Checking solana-clock v3.2.1
+    Checking solana-program-entrypoint v3.1.1
+    Checking solana-stake-history v1.1.0
+    Checking solana-last-restart-slot v3.2.0
+    Checking solana-slot-history v3.2.0
+    Checking solana-epoch-rewards v3.2.0
+    Checking solana-message v4.6.0
+    Checking solana-svm-feature-set v4.3.2
+    Checking solana-sysvar v4.2.0
+    Checking solana-system-interface v3.3.0
+    Checking solana-account v4.7.0
+    Checking solana-transaction v4.3.0
+    Checking combine v3.8.1
+    Checking solana-serialize-utils v3.1.2
+    Checking zmij v1.0.21
+    Checking hash32 v0.3.1
+    Checking rand_xorshift v0.3.0
+    Checking ff v0.13.1
+    Checking bytes v1.12.1
+    Checking serde_json v1.0.154
+    Checking group v0.13.0
+    Checking zerovec v0.11.5
+    Checking solana-svm-transaction v5.0.0
+    Checking solana-precompile-error v3.0.0
+    Checking enum-iterator v2.3.0
+    Checking solana-instructions-sysvar v4.0.0
+    Checking itertools v0.14.0
+    Checking solana-fee-structure v4.1.0
+    Checking eager v0.1.0
+    Checking solana-svm-callback v4.3.2
+    Checking solana-loader-v3-interface v7.0.0
+    Checking solana-stable-layout v3.0.1
+    Checking solana-svm-log-collector v4.3.2
+   Compiling openssl-src v300.6.1+3.6.3
+    Checking solana-svm-type-overrides v4.3.2
+    Checking pbkdf2 v0.11.0
+    Checking der v0.7.10
+    Checking solana-svm-timings v4.3.2
+    Checking smallvec v1.15.1
+    Checking pin-project-lite v0.2.17
+    Checking solana-svm-measure v4.3.2
+   Compiling openssl-sys v0.9.112
+    Checking solana-seed-phrase v3.0.0
+    Checking tinystr v0.8.2
+    Checking ark-std v0.5.0
+    Checking digest v0.9.0
+    Checking fnv v1.0.7
+    Checking futures-core v0.3.32
+    Checking litemap v0.8.1
+    Checking solana-sbpf v0.23.0
+    Checking writeable v0.6.2
+    Checking opaque-debug v0.3.1
+    Checking spki v0.7.3
+    Checking icu_locale_core v2.1.1
+    Checking ark-serialize v0.5.0
+    Checking potential_utf v0.1.4
+   Compiling crunchy v0.2.4
+    Checking zerotrie v0.2.3
+   Compiling zstd-sys v2.0.16+zstd.1.5.7
+    Checking itertools v0.13.0
+   Compiling serde_with_macros v3.18.0
+    Checking solana-transaction-context v4.3.2
+    Checking solana-program-runtime v4.3.2
+    Checking ark-std v0.4.0
+    Checking base16ct v0.2.0
+    Checking keccak v0.1.6
+   Compiling libsecp256k1-core v0.3.0
+    Checking sec1 v0.7.3
+    Checking ark-ff v0.5.0
+    Checking serde_with v3.18.0
+    Checking ark-serialize v0.4.2
+    Checking icu_provider v2.1.1
+    Checking icu_collections v2.1.1
+    Checking pkcs8 v0.10.2
+    Checking ed25519-dalek v2.2.0
+   Compiling blst v0.3.17
+    Checking itertools v0.10.5
+    Checking crypto-bigint v0.5.5
+    Checking num_cpus v1.17.0
+    Checking socket2 v0.6.3
+    Checking mio v1.2.0
+    Checking futures-sink v0.3.32
+   Compiling hashbrown v0.17.1
+    Checking tokio v1.50.0
+   Compiling indexmap v2.14.2
+    Checking threadpool v1.8.1
+    Checking elliptic-curve v0.13.8
+    Checking ark-poly v0.5.0
+    Checking ark-ff v0.4.2
+    Checking solana-keypair v3.1.2
+    Checking icu_properties_data v2.1.2
+    Checking icu_normalizer_data v2.1.1
+    Checking sha3 v0.10.9
+    Checking rfc6979 v0.4.0
+    Checking hashbrown v0.13.2
+    Checking rustls-pki-types v1.14.0
+    Checking foreign-types-shared v0.1.1
+    Checking ark-poly v0.4.2
+    Checking foreign-types v0.3.2
+   Compiling toml_edit v0.25.17+spec-1.1.0
+    Checking ecdsa v0.16.9
+    Checking icu_normalizer v2.1.1
+    Checking icu_properties v2.1.2
+    Checking agave-feature-set v4.3.2
+    Checking ark-ec v0.5.0
+   Compiling libsecp256k1-gen-ecmult v0.3.0
+   Compiling libsecp256k1-gen-genmult v0.3.0
+    Checking http v1.4.0
+    Checking pairing v0.23.0
+    Checking inout v0.1.4
+    Checking block-buffer v0.9.0
+    Checking crypto-mac v0.8.0
+    Checking byte-slice-cast v1.2.3
+    Checking simd-adler32 v0.3.9
+    Checking adler2 v2.0.1
+    Checking slab v0.4.12
+    Checking miniz_oxide v0.8.9
+    Checking blstrs v0.7.1
+    Checking ark-bn254 v0.5.0
+    Checking thiserror v1.0.69
+    Checking hmac v0.8.1
+    Checking sha2 v0.9.9
+    Checking cipher v0.4.4
+   Compiling libsecp256k1 v0.7.2
+    Checking idna_adapter v1.2.1
+   Compiling proc-macro-crate v3.5.0
+    Checking k256 v0.13.4
+    Checking getrandom v0.1.16
+    Checking ark-ec v0.4.2
+    Checking crc32fast v1.5.0
+    Checking solana-packet v4.3.0
+    Checking form_urlencoded v1.2.2
+   Compiling ring v0.17.14
+    Checking utf8_iter v1.0.4
+    Checking ark-bn254 v0.4.0
+    Checking idna v1.1.0
+   Compiling borsh-derive v1.8.1
+    Checking flate2 v1.1.9
+    Checking rand_core v0.5.1
+    Checking hmac-drbg v0.3.0
+    Checking http-body v1.0.1
+    Checking uriparse v0.6.4
+    Checking qstring v0.7.2
+    Checking tracing-core v0.1.36
+    Checking universal-hash v0.5.1
+    Checking futures-io v0.3.32
+    Checking arrayref v0.3.9
+    Checking derivation-path v0.2.0
+    Checking futures-task v0.3.32
+    Checking solana-nullable v1.3.0
+    Checking dyn-clone v1.0.20
+    Checking solana-zk-sdk-pod v0.1.2
+    Checking schemars v0.8.22
+    Checking futures-util v0.3.32
+    Checking solana-derivation-path v3.0.0
+    Checking polyval v0.6.2
+    Checking tracing v0.1.44
+    Checking borsh v1.8.1
+    Checking light-poseidon v0.2.0
+    Checking url v2.5.8
+    Checking aes v0.8.4
+    Checking ctr v0.9.2
+    Checking light-poseidon v0.4.1
+    Checking solana-keccak-hasher v3.1.0
+    Checking tokio-util v0.7.18
+    Checking uuid v1.23.1
+    Checking solana-bincode v3.1.0
+    Checking aead v0.5.2
+    Checking untrusted v0.9.0
+    Checking try-lock v0.2.5
+   Compiling zstd-safe v7.3.0
+    Checking atomic-waker v1.1.2
+    Checking tower-service v0.3.3
+    Checking solana-hash-512 v1.2.0
+    Checking solana-poseidon v4.0.0
+    Checking solana-sha512-hasher v1.0.1
+    Checking h2 v0.4.13
+    Checking codetracer_trace_types v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_types)
+    Checking want v0.3.1
+    Checking aes-gcm-siv v0.11.1
+    Checking httparse v1.10.1
+    Checking solana-seed-derivable v3.0.0
+    Checking solana-zk-elgamal-proof-interface v0.1.3
+    Checking rand_chacha v0.2.2
+    Checking solana-secp256k1-recover v3.3.0
+    Checking solana-bls12-381-syscall v0.1.1
+    Checking solana-bn254 v3.2.1
+    Checking futures-channel v0.3.32
+    Checking merlin v3.0.0
+    Checking solana-cpi v3.1.0
+    Checking solana-nonce v3.3.0
+    Checking solana-blake3-hasher v3.1.0
+    Checking solana-wincode-varint v1.1.0
+    Checking solana-big-mod-exp v4.0.0
+    Checking hkdf v0.12.4
+    Checking solana-curve25519 v4.0.1
+    Checking solana-serde-varint v3.0.1
+    Checking static_assertions v1.1.0
+    Checking openssl-probe v0.2.1
+   Compiling rustls v0.23.37
+    Checking pin-utils v0.1.0
+    Checking signature v1.6.4
+    Checking utf8parse v0.2.2
+   Compiling capnp v0.24.1
+    Checking solana-define-syscall v5.2.0
+    Checking solana-syscalls v4.3.2
+    Checking anstyle-parse v1.0.0
+    Checking hyper v1.8.1
+    Checking ed25519 v1.5.3
+    Checking twox-hash v1.6.3
+    Checking solana-vote-interface v6.1.0
+    Checking solana-zk-sdk v7.0.1
+   Compiling capnpc v0.24.1
+    Checking solana-nonce-account v4.3.0
+    Checking rand v0.7.3
+    Checking rustls-webpki v0.103.10
+    Checking solana-bls-signatures v3.4.0
+    Checking solana-borsh v3.0.2
+    Checking solana-compute-budget-interface v3.1.0
+    Checking curve25519-dalek v3.2.0
+    Checking solana-builtins-default-costs v4.3.2
+    Checking webpki-roots v1.0.9
+    Checking solana-compute-budget v4.3.2
+    Checking sync_wrapper v1.0.2
+    Checking solana-address v1.1.0
+    Checking half v2.7.1
+    Checking cbor4ii v1.2.3
+    Checking ipnet v2.12.0
+    Checking tower-layer v0.3.3
+    Checking anstyle v1.0.14
+    Checking is_terminal_polyfill v1.70.2
+    Checking colorchoice v1.0.5
+    Checking anstyle-query v1.1.5
+    Checking ciborium-io v0.2.2
+    Checking anstream v1.0.0
+    Checking tower v0.5.3
+    Checking ciborium-ll v0.2.2
+    Checking hyper-util v0.1.20
+    Checking solana-bpf-loader-program v4.3.2
+    Checking solana-pubkey v3.0.0
+    Checking ed25519-dalek v1.0.1
+   Compiling codetracer_trace_format_capnp v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_format_capnp)
+    Checking solana-compute-budget-instruction v4.3.2
+    Checking webpki-roots v0.26.11
+    Checking solana-vote-program v4.3.2
+    Checking solana-system-program v4.3.2
+    Checking solana-zk-elgamal-proof-program v4.3.2
+    Checking ruzstd v0.7.3
+    Checking http-body-util v0.1.3
+    Checking agave-transaction-view v6.1.0
+    Checking solana-secp256k1-program v3.0.1
+    Checking solana-zk-token-proof-program v4.3.2
+    Checking solana-compute-budget-program v4.3.2
+    Checking solana-ed25519-program v3.0.0
+    Checking ryu v1.0.23
+    Checking fallible-iterator v0.3.0
+    Checking iri-string v0.7.11
+    Checking clap_lex v1.1.0
+    Checking clap_builder v4.6.0
+    Checking tower-http v0.6.8
+    Checking ureq v2.12.1
+    Checking gimli v0.31.1
+   Compiling codetracer_trace_writer_nim v0.1.0 (/home/user/codetracer-trace-format/codetracer_trace_writer_nim)
+    Checking serde_urlencoded v0.7.1
+    Checking solana-builtins v4.3.2
+    Checking solana-runtime-transaction v4.3.2
+    Checking object v0.36.7
+    Checking solana-loader-v4-interface v3.1.0
+    Checking ciborium v0.2.2
+    Checking cpp_demangle v0.4.5
+    Checking zstd v0.13.3
+    Checking agave-reserved-account-keys v4.3.2
+    Checking solana-fee v4.3.2
+    Checking solana-feature-gate-interface v4.0.0
+    Checking solana-loader-v3-interface v8.1.1
+    Checking solana-address-lookup-table-interface v3.2.0
+    Checking itertools v0.15.0
+    Checking nom v8.0.0
+    Checking memmap2 v0.9.10
+    Checking encoding_rs v0.8.35
+    Checking urlencoding v2.1.3
+    Checking ansi_term v0.12.1
+    Checking solana-native-token v3.0.0
+    Checking typed-arena v2.0.2
+    Checking indenter v0.3.4
+    Checking hex v0.4.3
+    Checking mime v0.3.17
+   Compiling rustix v1.1.4
+    Checking eyre v0.6.12
+    Checking addr2line v0.24.2
+    Checking codetracer_ctfs v0.1.0 (/home/user/codetracer-trace-format/codetracer_ctfs)
+    Checking clap v4.6.0
+    Checking zeekstd v0.6.2
+    Checking solana-sbpf v0.19.0
+    Checking bs58 v0.5.1
+    Checking linux-raw-sys v0.12.1
+    Checking codetracer_trace_format_cbor_zstd v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_format_cbor_zstd)
+    Checking codetracer_trace_writer v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_writer)
+    Checking fscommon v0.1.1
+    Checking fastrand v2.3.0
+    Checking codetracer_trace_reader v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_reader)
+    Checking tempfile v3.27.0
+   Compiling openssl v0.10.76
+   Compiling native-tls v0.2.18
+    Checking solana-secp256r1-program v3.0.0
+    Checking agave-precompiles v4.3.2
+    Checking tokio-native-tls v0.3.1
+    Checking litesvm v0.18.1
+    Checking hyper-tls v0.6.0
+    Checking reqwest v0.12.28
+    Checking codetracer-solana-recorder v0.1.0 (/home/user/codetracer-solana-recorder)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 30s
+bash tests/verify-cli-convention-no-silent-skip.sh
+ok: '--format' absent from top-level --help
+ok: 'CODETRACER_FORMAT' absent from top-level --help
+ok: '--help' present in top-level --help
+ok: '--version' present in top-level --help
+ok: 'ct print' present in top-level --help
+ok: '--format' absent from record --help
+ok: 'CODETRACER_FORMAT' absent from record --help
+ok: '--out-dir' present in record --help
+ok: '--format' absent from replay --help
+ok: 'CODETRACER_FORMAT' absent from replay --help
+ok: '--out-dir' present in replay --help
+ok: 'codetracer-solana-recorder' present in --version output
+ok: CODETRACER_SOLANA_RECORDER_OUT_DIR referenced in src/
+ok: CODETRACER_SOLANA_RECORDER_DISABLED referenced in src/
+verify-cli-convention-no-silent-skip: all checks passed
+--- end output ---
+exit   : 0
+end    : 2026-12-12T09:31:27Z
+duration: 180s
+
+=== STEP S4-test: just test (CI: Test) = just build-decoder; cargo test --locked; bash tests/verify-cli-convention-no-silent-skip.sh
+run as : gate (uid 30033) via: su - gate -c 'timeout 4800 bash -l /opt/gate/steps/S4-test.sh'
+cwd    : /home/user/codetracer-solana-recorder
+command: export GITHUB_WORKSPACE=/home/user/codetracer-solana-recorder
+nix develop /nix/store/w4s7bwhwzz2iwnp9qv437ffhzrph9cfj-nix-shell-env --command just test
+HEAD   : 539581e87b4cf2b2dd5b913fc9a6668bbc9c2262  tree b63a6820b73bba75ad3dfe6043b82b09171e9a54
+start  : 2026-12-12T09:31:37Z
+--- output ---
+CodeTracer Solana Recorder dev shell
+cd ../codetracer-trace-format-nim && direnv exec . just build-ct-print
+[0mdirenv: loading /home/user/codetracer-trace-format-nim/.envrc
+[0mdirenv: loading https://direnv-flake-overrides.blocksense.network/plugin (sha256-CMc2XpOI2l3pi9j+GKjjInH0AG9lcw4Pzapi0iM1sNI=)
+Warning: failed to close temp file: close /home/gate/.cache/direnv/cas/tmp2031807685: file already closed
+Warning: failed to remove temp file /home/gate/.cache/direnv/cas/tmp2031807685: remove /home/gate/.cache/direnv/cas/tmp2031807685: no such file or directory
+[0mdirenv: flake-overrides: warn sibling '/home/user/nim-results' has no flake.nix; skipping
+[0mdirenv: flake-overrides: warn sibling '/home/user/nim-stew' has no flake.nix; skipping
+[0mdirenv: using flake .
+copying path '/nix/store/rpml9yjl830cy6wyc08l9qlgakw4b93p-git-2.51.2-doc' from 'https://cache.nixos.org'...
+copying path '/nix/store/d8jrr4rj6827s0d5b9baqxrsyafqk6zd-iana-etc-20251215' from 'https://cache.nixos.org'...
+copying path '/nix/store/75pp3hj82iirdfl7c153akl56kpffn1z-iana-etc-20250505' from 'https://cache.nixos.org'...
+copying path '/nix/store/xakkd7mhg6dindq35ji8smr4j9ypwpn7-mailcap-2.1.54' from 'https://cache.nixos.org'...
+copying path '/nix/store/7g2rwy25wdndxy3zr7q8d49bxyjbzcw0-mailcap-2.1.54' from 'https://cache.nixos.org'...
+copying path '/nix/store/rzwscx6kdmr9mz929crrn0ib5mblabq0-perl5.40.0-Digest-HMAC-1.05' from 'https://cache.nixos.org'...
+copying path '/nix/store/hbmi1698ahv93ib3rarv970s9m7qf9lj-perl5.40.0-FCGI-ProcManager-0.28' from 'https://cache.nixos.org'...
+copying path '/nix/store/1p28kxcar15r7h61hl06g6sdcq0ix142-perl5.40.0-HTML-TagCloud-0.38' from 'https://cache.nixos.org'...
+copying path '/nix/store/4dgcknx1ki4xykkbf7c2z3ybnfpapyx5-perl5.40.0-URI-5.21' from 'https://cache.nixos.org'...
+copying path '/nix/store/j55c4vhxi73ilpvzky44si39kyd8g7xg-perl5.40.0-libnet-3.15' from 'https://cache.nixos.org'...
+copying path '/nix/store/hvcpzbmw8hq5fzb424g9z6kkzhyx2iaw-tzdata-2026a' from 'https://cache.nixos.org'...
+copying path '/nix/store/ga3b95jkyvknam1nxl25r95nyk87ix25-tzdata-2026b' from 'https://cache.nixos.org'...
+copying path '/nix/store/phpq5h7cp6y1w84aysy29548irqy5dd9-gcc-14.3.0-libgcc' from 'https://cache.nixos.org'...
+copying path '/nix/store/ay97s1f26l2l965g2wxiy9is8k7yngsi-gnu-config-2024-01-01' from 'https://cache.nixos.org'...
+copying path '/nix/store/9a975kwlj5hyfq8y6hsapfaj5pj7g090-linux-headers-6.16.7' from 'https://cache.nixos.org'...
+copying path '/nix/store/3li179rbvavicn6jamhi2nxzsf09w1da-perl5.40.0-Encode-Locale-1.05' from 'https://cache.nixos.org'...
+copying path '/nix/store/9xrxz7ykc2pw9aa1zrbix0lzxkpwky46-curl-8.19.0-man' from 'https://cache.nixos.org'...
+copying path '/nix/store/cni8h48r0c96xjlndndabai63hz9dmzr-die-hook' from 'https://cache.nixos.org'...
+copying path '/nix/store/7nww4d4yl7jzf66qllvyn61xb21vp7ry-gcc-15.2.0-libgcc' from 'https://cache.nixos.org'...
+copying path '/nix/store/hjwppd89fk8781xl4r35xqlddwqi5f66-libunistring-1.4.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/ipz4lbivx3q7gr79130d6g5ix35vibnw-libunistring-1.4.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/mkrv558hn00ax70pln35kv4bqypqda3j-mirrors-list' from 'https://cache.nixos.org'...
+copying path '/nix/store/6nnarydxi016l6vl7rm3s7yplm1rxm8w-ncurses-6.5-man' from 'https://cache.nixos.org'...
+copying path '/nix/store/2p5ivs6ifqiqwgwxq7ji3nsyg25sw7dc-nghttp2-1.68.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/2rxalpphb85idz7r9wb1843ar6ckdm18-perl5.40.0-HTML-Tagset-3.20' from 'https://cache.nixos.org'...
+copying path '/nix/store/nwyw9hhpi3hwd0q8893lzickag78pz8r-perl5.40.0-IO-HTML-1.004' from 'https://cache.nixos.org'...
+copying path '/nix/store/bhdlb7gx2rxr8ibxmcdg0lhlmsh9q6nl-perl5.40.0-LWP-MediaTypes-6.04' from 'https://cache.nixos.org'...
+copying path '/nix/store/a881w4nx10rpy8jkrwwh3cdgiap4h351-perl5.40.0-Mozilla-CA-20230821' from 'https://cache.nixos.org'...
+copying path '/nix/store/rwx2g6byfnzab02rhmr2kcblhzppnhy8-perl5.40.0-Test-Needs-0.002010' from 'https://cache.nixos.org'...
+copying path '/nix/store/bczp7i028rlsb5fz0cy4apy292jdjy8z-perl5.40.0-Test-RequiresInternet-0.05' from 'https://cache.nixos.org'...
+copying path '/nix/store/ji9p53rza4s127zssnc2aapsicfr26k8-perl5.40.0-TimeDate-2.33' from 'https://cache.nixos.org'...
+copying path '/nix/store/mh7w99pvgf8cw6wvvl0nmsqll6i8n4mq-perl5.40.0-Try-Tiny-0.31' from 'https://cache.nixos.org'...
+copying path '/nix/store/q37xbgpmgl8zb1779gbqwbabr2xnywww-publicsuffix-list-0-unstable-2026-01-25' from 'https://cache.nixos.org'...
+copying path '/nix/store/qjxwvydl5f07l8zgg6p2pyypll8ybc9n-publicsuffix-list-0-unstable-2026-05-13' from 'https://cache.nixos.org'...
+copying path '/nix/store/12z9m0nh51i1965m963n15v69dhkd47c-setup-debug-info-dirs-hook' from 'https://cache.nixos.org'...
+copying path '/nix/store/szn89qf7w3ndjc0by7gqvzvsmb8vai4j-perl5.40.0-Net-HTTP-6.23' from 'https://cache.nixos.org'...
+copying path '/nix/store/hvis38ixpb63308zi0qpz6abqggkn0i3-perl5.40.0-WWW-RobotRules-6.02' from 'https://cache.nixos.org'...
+copying path '/nix/store/dxb9vpx2av64j5llj0bv92rb2drzi12s-source' from 'https://cache.nixos.org'...
+copying path '/nix/store/zlvydh6q1rv1jza79b21yhi07ic0dkkg-libidn2-2.3.8' from 'https://cache.nixos.org'...
+copying path '/nix/store/qywg7bxskvihq62ms2g51fkzkrdnyfkh-libidn2-2.3.8' from 'https://cache.nixos.org'...
+copying path '/nix/store/4s62rh5iq4n39jh159vnyhcw5vcxd4dn-update-autotools-gnu-config-scripts-hook' from 'https://cache.nixos.org'...
+copying path '/nix/store/k9wyc5v2q50cgpdyls5c22xk18nk6hjh-perl5.40.0-Test-Fatal-0.017' from 'https://cache.nixos.org'...
+copying path '/nix/store/fv5lgysa3hmf3l3dkkpwvndcg6xwhy8m-xgcc-14.3.0-libgcc' from 'https://cache.nixos.org'...
+copying path '/nix/store/aasbksznz37vw5pb26wq86209q5cmza8-xgcc-15.2.0-libgcc' from 'https://cache.nixos.org'...
+copying path '/nix/store/7y3nkp1ygncjr2gbyxc3lj4zim1m7qnz-zlib-1.3.2-static' from 'https://cache.nixos.org'...
+copying path '/nix/store/8kvxvr3pmsypxiypq4g8zy13glnfr7nx-glibc-2.42-67' from 'https://cache.nixos.org'...
+copying path '/nix/store/7nbi22pcc92y2fqbkyp7h3srvvklmckb-glibc-2.40-224' from 'https://cache.nixos.org'...
+copying path '/nix/store/3ijxymd73jhgp3j37kvv50c9w9fjflfz-perl5.40.0-HTTP-Date-6.06' from 'https://cache.nixos.org'...
+copying path '/nix/store/sagasp2k3yp94qsv21bcx6cbpvp36fbq-perl5.40.0-File-Listing-6.16' from 'https://cache.nixos.org'...
+copying path '/nix/store/ksadqf4whnx22mzgagrxx55qgfls99mn-perl5.40.0-HTTP-CookieJar-0.014' from 'https://cache.nixos.org'...
+copying path '/nix/store/yz9fdbdlmfyvivgxkwdsnj5l0lg7j0c0-attr-2.5.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/3hgg7pr65imdrifqqh3flg3arvkc2r22-bash-5.3p3' from 'https://cache.nixos.org'...
+copying path '/nix/store/c9gi6iyyki9z92gycdb13wbpjqxwsxis-bzip2-1.0.8' from 'https://cache.nixos.org'...
+copying path '/nix/store/rdcds33gd7zgrfichjkvy6ycvyk8cfxk-brotli-1.1.0-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/88d79vz87a5g3wsclabrgqd93jqh5yv8-gawk-5.3.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/dn34cing3fxa7j6pi29xrfxp2nrb0i3y-expat-2.7.5' from 'https://cache.nixos.org'...
+copying path '/nix/store/7n5v17xplf71jkc7km6kk6midfzmd3s7-gmp-6.3.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/c6grv5gm7rav850gaggagr248wy5r3kq-ed-1.22.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/6s5jp0cchd4jjq474xkfymj18l6i5x95-glibc-2.40-224-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/ybp235ps7m4yd85v0pgvqkhd4xmxf6jq-gcc-14.3.0-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/762xf2r1zmpyk5m2jk2k51iyrz1cj7s8-expand-response-params' from 'https://cache.nixos.org'...
+copying path '/nix/store/wxy7sj4vxcbvkjsplbjsy40mzjm8d4xc-gdbm-1.26-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/djjc508wnfdwmkv5xrxxqx5r2v09yxfp-gnumake-4.4.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/08nfpyc4qhzdkc37nznvfpbybihyr063-attr-2.5.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/zh1ijdhb6gng1509b1zrilb6xlzx60j6-bash-5.3p9' from 'https://cache.nixos.org'...
+copying path '/nix/store/k6p4kfg37jksiaqkapx0vllh92z7r7id-brotli-1.2.0-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/8gyg3xn9i8xdz42yhbl0d3vmmz8phcs0-bzip2-1.0.8' from 'https://cache.nixos.org'...
+copying path '/nix/store/g36v1ss2ywkqp751wlkhnd8n9zaqkg2w-bzip2-1.0.8-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/f9zy83r51fxj1j8db10pv5ccvvakrsyd-acl-2.3.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/2xfxv5d6j19nqlxaqpxvrd5y28j8x3x4-c-ares-1.34.6' from 'https://cache.nixos.org'...
+copying path '/nix/store/vr1j1sr76ayl3r4j99b0bdl3mcny3ha5-c-ares-1.34.6' from 'https://cache.nixos.org'...
+copying path '/nix/store/lawdl6fwyj55dign3dasn96cy1asgags-expat-2.8.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/hngmi01i8wgi25a0byrxcn4ysz5j79mw-gcc-15.2.0-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/0gr13av5discrw3ffn20bay1spv2c7h4-c-ares-1.34.6-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/75bbfamip7akc94cpds1zq3xrjsj048y-gdbm-1.26-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/39l6rhxg9qb07q3862p4zcr2s4146p1r-glibc-2.40-224-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/4zi0y6cmpjnbhmgrx7vfgqkyv5z1z4z0-gnused-4.9' from 'https://cache.nixos.org'...
+copying path '/nix/store/xl6pd2spjajwcpq09fnmnjv5psqmlmma-gnutar-1.35' from 'https://cache.nixos.org'...
+copying path '/nix/store/rhp8ph1q699irvmacp27x3sw84slk32i-gzip-1.14' from 'https://cache.nixos.org'...
+copying path '/nix/store/y574lyg1hs7zy43v5q255fz8xq0qp3wf-brotli-1.2.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/agj742h6zh3d5xwr1z0kd83jbf466fv3-isl-0.20' from 'https://cache.nixos.org'...
+copying path '/nix/store/7fqw2ibx2ljkx6gdh79wqy0ph95zznz2-json-c-0.18' from 'https://cache.nixos.org'...
+copying path '/nix/store/x0zgiss9hdzcsll3cswgfa937aqs12rq-acl-2.3.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/dlkag0m5p7b6d6nbhh091hq0s60q6vks-json-c-0.18' from 'https://cache.nixos.org'...
+copying path '/nix/store/69pl43dzdlfb8n0pig904kccf1j5rks2-keyutils-1.6.3-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/pcq77h5mhc5nfvf1rs92a5l5g0kaapdg-brotli-1.2.0-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/c985nba7m9vjl11i39wwhdpxnkxhlz1f-keyutils-1.6.3-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/gzpx9ardq9njswhpv1cakxzih1ig3jzd-libev-4.33' from 'https://cache.nixos.org'...
+copying path '/nix/store/chc8cxmnqxgnf4i0y89m292wm6290qsy-libffi-3.5.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/n28qgdj8c1q41kf7n4y1jxa6ckp85m3c-libffi-3.5.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/y50kmaizsrpwg589cbwr00c53vqfmqyn-libipt-2.1.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/009gwlbgzg0ybil10v0q56gpgyvsi3wr-libpsl-0.21.5' from 'https://cache.nixos.org'...
+copying path '/nix/store/s6xkmgj0zc7vyjhlfyl7zrbs4hpvfmvj-libpsl-0.21.5' from 'https://cache.nixos.org'...
+copying path '/nix/store/hb0162ab7wxqm1sdfy23zbmgayj1z6aj-libuv-1.52.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/fcn7j45ia0vf1x6cjbmmff725xza1l4b-libxcrypt-4.5.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/xj19x5ivzayr418kv9pg5rwvp6bm404n-libyaml-0.2.5' from 'https://cache.nixos.org'...
+copying path '/nix/store/j3sa6pskpfznyrgssf2xidwv6s135yra-llhttp-9.4.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/5xk1n7bw6y25szrwkjbdpppxrdchjjrq-make-shell-wrapper-hook' from 'https://cache.nixos.org'...
+copying path '/nix/store/mc5phzxsq1a7l15il4zam170y75k8y4v-mpdecimal-4.0.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/xnlpfhi3m3in4b1h8h905hpv97gc8b07-mpdecimal-4.0.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/1ngdf6ag33bs7wfiszghah0yvkl5rnyd-boehm-gc-8.2.8' from 'https://cache.nixos.org'...
+copying path '/nix/store/7cfsh0m5d6fwkdd6ry3d3aknmbmjykcs-gettext-0.25.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/dw8qxi3l3j5ip7i6kjyp9jnr4nsp63g7-gmp-with-cxx-6.3.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/hi0ar880110k6jsmmili7dh1gq3cg2a9-gmp-with-cxx-6.3.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/8vx8avzfcpcldsipwd7iz65r7ig9p4dv-icu4c-76.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/0azm9ys6vznh4ivbf02ch3g9aly7rsvv-just-1.43.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/9dx1l7x3fbps5i3ad6lrw27i6c65balj-libuv-1.52.1-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/xns8hyvcxcj38sn3zfqdyzjs0647g0hx-mpfr-4.2.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/l7890dh7yg3k88q80qfjxcq2g2ykh978-llhttp-9.4.1-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/y3hdy1pjx73rlg01h8k4ajs5blqlivq2-boehm-gc-8.2.8-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/ffyzkisqs4vc4mg28bwwlyqjf8i9ph6b-ncurses-6.5' from 'https://cache.nixos.org'...
+copying path '/nix/store/ak7q0g0hr5yjbr6nbqy1abzd0r7gl0g9-mpfr-4.2.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/hqkszxk2c0cxvd04xa4gsaqs182dw8l2-coreutils-9.8' from 'https://cache.nixos.org'...
+copying path '/nix/store/mxq1r9w2w2y9lsqb5fkcyb5xbbki1n57-ncurses-6.6' from 'https://cache.nixos.org'...
+copying path '/nix/store/0zc8py7pvw9wbfyym6204ddam722w7rj-gmp-with-cxx-6.3.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/rfabfsmwq02sn94mb3qg9jwvxbqfwmsr-gmp-with-cxx-6.3.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/x0hg00gynjv9m0i49rc1p9jsqfrww52w-editorconfig-checker-3.8.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/sw10zxhzf97isship9a6ngv994zkpmyp-icu4c-78.3' from 'https://cache.nixos.org'...
+copying path '/nix/store/84s6rqgnpndvybrmy633axa1ppdg9gzr-minio-2025-10-15T17-29-55Z' from 'https://cache.nixos.org'...
+copying path '/nix/store/yjvlpi792ihsf7n6ciwfzb4r0avsa4wd-libmpc-1.3.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/klqs4z7d7nih5q88ih35chdwrdgvvc1q-nghttp2-1.68.1-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/nwdx17b0xpchhig38b90rnzvf1fyx51g-nghttp2-1.68.1-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/w73y27sld7x920ffnipw3a8xd1agchdl-nghttp2-1.69.0-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/864dm15099183g215lc80b4a1y7wnnir-nghttp3-1.15.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/ql42q1jvff4a97fv669lfnvcq6arz0pa-nghttp3-1.15.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/g87r0ymgwasv3m4m4n6yplaclnll9zfn-numactl-2.0.18' from 'https://cache.nixos.org'...
+copying path '/nix/store/g09cflpnp4g80q56sj9dng1qzv4v4ybc-numactl-2.0.18' from 'https://cache.nixos.org'...
+copying path '/nix/store/sr26flm2nkfa12dkrwj2630kqsfakky4-coreutils-9.11' from 'https://cache.nixos.org'...
+copying path '/nix/store/by19gg2pqp2b1gqphdf6bwk2g3hgak79-openssl-3.6.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/cw3a3yz8vrfsz53ypjw8hspy5hzzx2py-diffutils-3.12' from 'https://cache.nixos.org'...
+copying path '/nix/store/8xhaz2ysixijy8sgzmwmhlialqqind1p-findutils-4.10.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/l0vl4dali2mvbpi30a8da1f71jl85myg-openssl-3.6.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/2kd1irci8q9q68d5kbc8xp6v0l1zb5l9-nghttp2-1.68.1-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/wjlr3l4gdxsnji1sky91kh7m4q7mmxy8-openssl-3.6.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/zcdmfjz21gr4w43lbainxnk05b7jh07h-opentofu-1.12.3' from 'https://cache.nixos.org'...
+copying path '/nix/store/1zfj3dfa76ss61d1daxp5ibwnrq3lvdd-nghttp3-1.15.0-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/wgnxx41q3d2cx6j5wk2s5bkjyzrr3ggn-patch-2.8' from 'https://cache.nixos.org'...
+copying path '/nix/store/5mrhn7sj5hmx1sqqj1568sya450yarvx-patchelf-0.15.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/gx4npscfjwxvn5q2sqcd8pnpph6p2g04-pcre-8.45' from 'https://cache.nixos.org'...
+copying path '/nix/store/nm1r86xxvj45gyqpxha74cddb3d28wzm-pcre2-10.46' from 'https://cache.nixos.org'...
+copying path '/nix/store/x2zjc47pkhcwxr4iyv5xj3hdqfzfnyd9-pcre2-10.46' from 'https://cache.nixos.org'...
+copying path '/nix/store/rjs6prgms4a16k5a4c7z90m6xknhlhvi-perl5.40.0-Clone-0.46' from 'https://cache.nixos.org'...
+copying path '/nix/store/r4p5r6q0n3lmidd0yq2zblqxvim0xsb3-krb5-1.22.1-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/60i2iii6m4c5vnppnzk0xy8dc2lzd9ny-ngtcp2-1.22.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/3ffi89rlwcqww9x71pf95miyik5jhnv9-openssl-3.6.2-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/7jss78yni1945gbb2jy45kdf9byyq7xn-perl5.40.0-Crypt-URandom-0.55' from 'https://cache.nixos.org'...
+copying path '/nix/store/hm0w69k0j6w8v2hywhayg03kla43kh79-perl5.40.0-FCGI-0.82' from 'https://cache.nixos.org'...
+copying path '/nix/store/kj73fnsp8vd3pr54j1i2acw94nzi63vw-krb5-1.22.2-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/pg672d2fmabasghm8xcz6j9avh1a30jc-icu4c-78.3-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/lk89z9iw03dg967ddm1bk8zb76g1npyw-nghttp2-1.69.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/fs8nqcqbz72ljxfhppqnr5g742s9w84n-nim-unwrapped-2.2.4' from 'https://cache.nixos.org'...
+copying path '/nix/store/j92gvvi4ixkm332fk97mvnq7mary758f-ngtcp2-1.22.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/clvbx203wyqkdnqc5ngyhjlhcqn5s9x9-openssl-3.6.2-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/k3wiv3qqa4y0im5v1iq2jy4h9cm32dfc-gnugrep-3.12' from 'https://cache.nixos.org'...
+copying path '/nix/store/xswi4xm6xgkd7p84blsavxsv20x24w3w-pcre-8.45-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/gg9vd2nwg8r217ivmmywd1rgsmbi56kv-perl5.40.0-Authen-SASL-2.1900' from 'https://cache.nixos.org'...
+copying path '/nix/store/w8xlvapzxcz23ba312q119p57bnc7200-gnugrep-3.12' from 'https://cache.nixos.org'...
+copying path '/nix/store/d3w16zr2ig3w9xbsbzpfx8ffmkhahs85-perl5.40.0-HTTP-Message-6.45' from 'https://cache.nixos.org'...
+copying path '/nix/store/f1h5xcj5pnavg6cb2anq8jzf4camssik-ngtcp2-1.22.1-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/cqkz127l4l98xgp7p6y1j2cqvyx0w3jl-openssl-3.6.2-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/i0jqva96qfgc76g8w7jbyiv6h3si07b9-openssl-3.6.2-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/1gx922dz9w09040kmfp96qpk78yngbc1-perl5.40.0-Net-SSLeay-1.92' from 'https://cache.nixos.org'...
+copying path '/nix/store/4xp8hvv4wwxylhpik0i10l9bz6a74jaz-nghttp2-1.69.0-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/8k9hj5v6i99m9mvbim4w4pp3jpcgm4nn-pcre-8.45-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/h45nzc62zjbjrb4j018a5ynp8krvfwfy-krb5-1.22.1-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/1gkfhsvv1zvrbi4zqncfsh8ri3ham2di-perl5.40.0-TermReadKey-2.38' from 'https://cache.nixos.org'...
+copying path '/nix/store/nj4cxzrp0s5zggvgyliqjhfknx1r5sxm-openssl-3.6.2-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/8h5kqwfl10j6wvk60xvh3zwhk21qgvjx-pkg-config-0.29.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/68sp1y7i1qk4s284kc95wss6rjvhid6c-prek-0.2.17' from 'https://cache.nixos.org'...
+copying path '/nix/store/fjbdd14llanic67a657591p8df3gxpdg-perl5.40.0-HTML-Parser-3.81' from 'https://cache.nixos.org'...
+copying path '/nix/store/x6xiv8kylv8fidsmfalhpcx4dldlh3vr-perl5.40.0-HTTP-Daemon-6.16' from 'https://cache.nixos.org'...
+copying path '/nix/store/152r53lcc9nn8ms288p76hinbk4zyg5w-perl5.40.0-HTTP-Cookies-6.10' from 'https://cache.nixos.org'...
+copying path '/nix/store/ssvk1gdk11avd0ngszq3bymcpvxhk5rp-perl5.40.0-HTTP-Negotiate-6.01' from 'https://cache.nixos.org'...
+copying path '/nix/store/mcihgd7swciqazqhygblqggmby350rl7-simdjson-4.6.4' from 'https://cache.nixos.org'...
+copying path '/nix/store/qi22r2qc7fnvnw807pdc5p9a7yrxi6rr-openssl-3.6.2-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/qhr81gkafwyczvwk173ymahhwrilfv5i-pkg-config-wrapper-0.29.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/vkn3sbjx1mwr8miir649lp0w1hchszcn-simdutf-6.5.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/g90zxr428fxw0z33l8sm5420a5bpcr6j-perl5.40.0-CGI-4.59' from 'https://cache.nixos.org'...
+copying path '/nix/store/026dr1aa94hb0gp2pyzjxyvmcgdy5j8d-simdutf-9.0.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/c1g2l2ki0rgf30amwkd2jag992qkv8qm-util-linux-minimal-2.41.4-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/nvzf6a62pyd9fsddawhl2dwhm7sjcby4-util-linux-minimal-2.42-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/2z5wwsf8bfjslgf53p4z208sb75h3x7b-uvwasi-0.0.23' from 'https://cache.nixos.org'...
+copying path '/nix/store/byp36rn94r7sbsg01cy1zzlmyhhclbp5-which-2.23' from 'https://cache.nixos.org'...
+copying path '/nix/store/nz0fk77nbvcgz5rfza65xv3f86ihfp7p-perl5.40.0-CGI-Fast-2.16' from 'https://cache.nixos.org'...
+copying path '/nix/store/5in6zgkbrkg39lklbbifmf969n8bz742-perl5.40.0-IO-Socket-SSL-2.083' from 'https://cache.nixos.org'...
+copying path '/nix/store/bbk5ss80g5rgnwgn9b8br4l29km8plh9-xz-5.8.3' from 'https://cache.nixos.org'...
+copying path '/nix/store/sliwpszl1rk1ij7n5cxw0y6jj48r0p7k-ada-3.4.4' from 'https://cache.nixos.org'...
+copying path '/nix/store/pgkgcrhsdiz08rinb4crlcykd5fj15l2-xz-5.8.3' from 'https://cache.nixos.org'...
+copying path '/nix/store/z2cc4m1km54by9kiwlyny7pnpqlk8j6j-krb5-1.22.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/dbz6pb9g67kpgpl95k8d85kzpxm1c32p-zlib-1.3.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/lf793zr9yfa0dpph8jlxbbdnvnahvq8b-zlib-1.3.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/4sq0awhi6w9zw9qb08amnams96a0kwp5-zstd-1.5.7' from 'https://cache.nixos.org'...
+copying path '/nix/store/pfa0cd0m3d2fvhrfm81piizqvdc5vfh8-zlib-ng-2.2.5' from 'https://cache.nixos.org'...
+copying path '/nix/store/fsvb5zrsm1n7m5wshm570imspffi7i8f-zstd-1.5.7' from 'https://cache.nixos.org'...
+copying path '/nix/store/d9c9w2y52gffj7zz1b76j0f8fbp5ww4d-libssh2-1.11.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/bj7r4vmxndczkaz97xc7qsd5dj5n75s5-perl5.40.0-Net-SMTP-SSL-1.04' from 'https://cache.nixos.org'...
+copying path '/nix/store/y2my9k2qqbm3ldcgflkmfp9rz2595v8c-binutils-2.44-lib' from 'https://cache.nixos.org'...
+copying path '/nix/store/018l43lbsqbrsasrfdcxxb5s4s161fkr-file-5.45' from 'https://cache.nixos.org'...
+copying path '/nix/store/ipr6y28viyqkhkg58rdvy27m01q5j5nh-gcc-14.3.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/3kabc3hxfvdvrjy4babk34pairib3c0i-libssh2-1.11.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/8fp5asqnw17ijy009gssqlnkn12d1s9d-libssh2-1.11.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/55c9z5n6flgs7mcsw9rsy0ldnxkbxwnn-perl-5.40.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/5ji5924yd02lmva6bmp7k65gfs2696z7-curl-8.20.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/zcwwwvyz2dh590vamgznbn8qxrlivgck-boost-1.87.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/p0070ky52z5qq0s7815dc93v1xh9bnd4-sqlite-3.50.4' from 'https://cache.nixos.org'...
+copying path '/nix/store/4f56chvwb27zp076kzj1ys1wab61q2cd-krb5-1.22.1-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/i7mdvmliqcb5lz0nqija8rq55vws6gi8-binutils-2.44' from 'https://cache.nixos.org'...
+copying path '/nix/store/5vni9zvi5ba7hrbhr4hffj2200drk14p-curl-8.19.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/rvq7rwy1c2af14g7sjak01ay17vn7gc6-libssh2-1.11.1-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/xs839lb80zkhgrwqvvan0m4nhb9bp5vm-curl-8.19.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/hfi7wfmjsap0l5jzjgphz4m76w3s9sm4-sqlite-3.50.4-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/12cm2m4pdfanj5li94hwxpdfzrfdfngj-sqlite-3.51.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/a8phd5lf9wrzgz9mrsg4y3rp7si1yakz-elfutils-0.194' from 'https://cache.nixos.org'...
+copying path '/nix/store/pfaam25wgs7ls2bfmq8mdqdmnhbk7j2f-sqlite-3.51.2-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/3x3p3mhwn18q7qplxn34i13rdmswi0qm-xz-5.8.3-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/1b6h99dw7bk4wbn77kbalih42zbc67m1-elfutils-0.194' from 'https://cache.nixos.org'...
+copying path '/nix/store/mp3m5x320l4nwmf7q8p8rlplx2mi97wp-curl-8.19.0-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/a9psmsc93llkravrd50rrv8k3dwdw60x-zlib-1.3.2-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/7cysvl3fn6h723h5hk7vykl7kwkwvpmn-sqlite-3.50.4-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/dws6w3bccbzxqamlkxw3fqad5by1df1b-source-highlight-3.1.9' from 'https://cache.nixos.org'...
+copying path '/nix/store/wkvc3p6ih0f7v7aqchj7lmn6j816sapf-zlib-1.3.2-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/s7hmpxm2pm4zxsbm0x1fhlzrdvr2v4ga-ncurses-6.5-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/brb97wgi4lld4km09dy5cnklkjr48fdq-readline-8.3p1' from 'https://cache.nixos.org'...
+copying path '/nix/store/w1cmsd5kg0jsj76cxj1vgfrsw3gk86yh-sqlite-3.51.2-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/pvir9l70j66xb9prq9cvq313r2n2na58-stdenv-linux' from 'https://cache.nixos.org'...
+copying path '/nix/store/gxxyccld1qfy1v98hbzv8g9yk1saqx82-zstd-1.5.7-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/qap9s0ndw3bc2x54r44wbvr7m1kz69k5-zstd-1.5.7-bin' from 'https://cache.nixos.org'...
+copying path '/nix/store/im7mcigg1x2bq9rg7z3h3i26pjmss0c7-readline-8.3p3' from 'https://cache.nixos.org'...
+copying path '/nix/store/mhi45zliliv6qhvhb8g5sycy3jpv47rf-nixfmt-1.3.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/vqkqfd9klnmvwkig1zwjcvvy7vlqyda5-nixfmt-1.2.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/lfbzxs5wyqd2122mpbj5azkxhxspw9cd-bash-interactive-5.3p3' from 'https://cache.nixos.org'...
+copying path '/nix/store/ipwx9ji7dbhr437ick3vns6hm3b6vhaj-curl-8.19.0-dev' from 'https://cache.nixos.org'...
+building '/nix/store/sf8y4wz4xlz3hlfhi62gfsfn8vnd8kj3-codetracer-trace-format-nim-nimble-seed.drv'...
+building '/nix/store/9rrwj87vgsqrvmjhqqxbcdxah8i4z1ba-trace-nim-nimble-supported-github-auth-source.drv'...
+copying path '/nix/store/0641h8qfqaxnwrsw2nzrz6i1wbzyx92l-bash-interactive-5.3p9' from 'https://cache.nixos.org'...
+copying path '/nix/store/l9k0anq0z7zz81zcwy035jfwap9ga6rl-python3-3.13.13' from 'https://cache.nixos.org'...
+copying path '/nix/store/l1lpq0apbbk689sx7rbch9800wwj2n7s-readline-8.3p1-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/h3a9w4pxf9p73d0dqc3rdplahyszxl2v-zstd-1.5.7-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/901v08c2caadg21jidzpy00d3lzjgrdc-zstd-1.5.7-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/sdfysgb89zdysrknjavcr0crs4qxpk8r-python3-3.13.12' from 'https://cache.nixos.org'...
+building '/nix/store/bx6cyhwyyq84id68yrw6zr52zz42vncg-nim-2.2.8.tar.xz.drv'...
+copying path '/nix/store/iz5lckcsg66r223si2gck7csk2hihj0m-binutils-wrapper-2.44' from 'https://cache.nixos.org'...
+copying path '/nix/store/qja53sbrldifkba1hcrwvz5m0m7whmyx-bash-interactive-5.3p3-dev' from 'https://cache.nixos.org'...
+copying path '/nix/store/g17mpswygd351j3pkv30qbs1hkb9bsr4-git-minimal-2.51.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/scl9b1j2vsl07pp54ahy455232ka7bz5-nodejs-slim-24.16.0' from 'https://cache.nixos.org'...
+building '/nix/store/p2nnlli354sbdak1a7j6glf5qcg91amd-trace-format-nim-tool-paths.json.drv'...
+copying path '/nix/store/ag4lhaf3yazrpm6kdm2j05qd9jiyilm7-nim_builder-2.2.4' from 'https://cache.nixos.org'...
+copying path '/nix/store/wmxpsgiyc2df2348jm6i33v2dkq4x77m-perl5.40.0-libwww-perl-6.72' from 'https://cache.nixos.org'...
+copying path '/nix/store/9dzp8xb7b32w0125grg80cg04dicc4z2-nodejs-slim-24.16.0-corepack' from 'https://cache.nixos.org'...
+copying path '/nix/store/d92cn3k9m5jbbyaysn723bk7vmaxnb47-nodejs-slim-24.16.0-npm' from 'https://cache.nixos.org'...
+copying path '/nix/store/zvj0hl7rhh0ccr5vkcg3ijs3xm3sgyac-nodejs-24.16.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/p22asx0c940hq2l30c7fkx13bxmsprm3-prettier-3.8.3' from 'https://cache.nixos.org'...
+copying path '/nix/store/grx6892wf0s7dw1kjx3librplg1cgw06-python3.13-ruamel-base-1.0.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/jmmdz0vkj4cphlyf6y7gdngm5hfhwisl-python3.13-ruamel-yaml-clib-0.2.15' from 'https://cache.nixos.org'...
+copying path '/nix/store/qa0cja0wgm7408k8z4bj84bx12scnpip-python3.13-ruamel-yaml-0.19.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/8v97ngkcpfzgghwnnr7fsz33p2x22gy9-gcc-wrapper-14.3.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/0i25iw4373868kjqhafvmd6pn1wwzkh3-stdenv-linux' from 'https://cache.nixos.org'...
+copying path '/nix/store/xw778bvafgfszj2vsn0zj2qdyl06pmwg-python3.13-pre-commit-hooks-6.0.0' from 'https://cache.nixos.org'...
+building '/nix/store/25ihp9f30243qj4xbnlp4n4b1lanc4a5-nim-bootstrap-2.2.8.drv'...
+copying path '/nix/store/bc18da77ygq4gvq02aa70nb89hj26bk9-gdb-16.3' from 'https://cache.nixos.org'...
+copying path '/nix/store/a1q31frm84l5d2hjm25ch80wm9bxk0m9-git-2.51.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/w4d8frx5vm7m2i5hz24nak01xkigrjgg-python3.13-iniconfig-2.1.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/lap7c0vqfdwmw8w27q66fvzqf4b6q7vc-python3.13-filelock-3.20.3' from 'https://cache.nixos.org'...
+copying path '/nix/store/x3y8r4c2crgjm0ngmqm1yf18b51xka0q-python3.13-cfgv-3.5.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/1jf280xx7mq5w7kxzrpnpa9ccgd0wjdx-python3.13-nodeenv-1.9.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/53lxphqfy28y6cmdr8s35m60280jvib5-python3.13-pluggy-1.6.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/ksmfck64s4f3j0msw4sdydw08pqm14n0-python3.13-packaging-25.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/3hmx91226vv1brzviaxvya62r49qbyrs-python3.13-distlib-0.4.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/5zqzyagaa1ymr62g083vg2nnr6b2qqh3-python3.13-pyyaml-6.0.3' from 'https://cache.nixos.org'...
+copying path '/nix/store/h05f93vq99yfgxa6gbllw02d8yrn5wy9-python3.13-pycparser-2.23' from 'https://cache.nixos.org'...
+copying path '/nix/store/fb908hpd6lln99lh3dqami4jfr8pvzcv-python3.13-pygments-2.19.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/lpj66v1sx707jcfj10kyylwp6cnqhm3q-python3.13-ukkonen-1.0.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/rg7pmywyyv1nfci8aw30jb1zd33wmdr4-python3.13-toml-0.10.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/rffmmc6lzqmw8n36j38jr2qm1gg54a7d-python3.13-platformdirs-4.5.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/gg2vygr3jzqwa4ch4dggk487339hf1pr-python3.13-virtualenv-20.33.1' from 'https://cache.nixos.org'...
+copying path '/nix/store/wx37hlyf5jlcxnvhj7pkdipmjlpsfydq-python3.13-cffi-2.0.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/zd0i1b1admc06z39vgpml46wp56lmrjb-python3.13-pytest-8.4.2' from 'https://cache.nixos.org'...
+copying path '/nix/store/05r79h4hmhqv9g2afv0b6avv5pgrvdv9-pytest-check-hook' from 'https://cache.nixos.org'...
+copying path '/nix/store/r2qpy8sif1n4pprw8918474q1vlr7vdy-python3.13-identify-2.6.15' from 'https://cache.nixos.org'...
+copying path '/nix/store/ckwwh1rs0ff3n45psjxgxfkabl5jbh6w-pre-commit-4.3.0' from 'https://cache.nixos.org'...
+copying path '/nix/store/dwjxgffsrj2zk3myyv917wkzl5i05d79-x86_64-unknown-linux-gnu-nim-wrapper-2.2.4' from 'https://cache.nixos.org'...
+building '/nix/store/4icxwcjh5dg5rhc83pljb5051h393fbr-nimble-0.20.1.drv'...
+building '/nix/store/allw2ir9nxz6jj85y6rfgwqmca40w83r-nim-2.2.8.drv'...
+building '/nix/store/w3j694gax3qyr0lc37jqaz730b4bpvbv-nix-shell-env.drv'...
+nimble buildCtPrint
+      Info: Using the environment variable: NIMBLE_DIR='/home/user/codetracer-trace-format-nim/.nimble'
+    Warning Error getting official releases from github
+  Executing task buildCtPrint in /home/user/codetracer-trace-format-nim/codetracer_trace_format.nimble
+Hint: used config file '/nix/store/ih7dxzla05hxpfrd08x908gg6w6hg47y-nim-2.2.8/nim/config/nim.cfg' [Conf]
+Hint: used config file '/nix/store/ih7dxzla05hxpfrd08x908gg6w6hg47y-nim-2.2.8/nim/config/config.nims' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/nim.cfg' [Conf]
+Hint: used config file '/home/user/codetracer-trace-format-nim/config.nims' [Conf]
+......................................................................................................................................
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(1178, 6) Hint: 'clearUsed' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/live_page.nim(65, 13) Warning: imported and not used: 'widestrs' [UnusedImport]
+..............
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1012, 6) Hint: 'appendU16LE' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1016, 6) Hint: 'appendU32LE' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/meta_dat.nim(1022, 6) Hint: 'appendVarintStr' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/record_chunk.nim(25, 27) Warning: imported and not used: 'types' [UnusedImport]
+....
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/cbor.nim(91, 3) Hint: 'CborKey0' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(452, 9) Hint: 'vid' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(453, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(462, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(480, 9) Hint: 'place' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(481, 9) Hint: 'index' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(482, 9) Hint: 'itemPlace' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_trace_writer/value_stream.nim(487, 9) Hint: 'id' is declared but not used [XDeclaredButNotUsed]
+..............
+/home/user/codetracer-trace-format-nim/src/codetracer_ctfs/cow_btree.nim(86, 3) Hint: 'HeaderTotal' is declared but not used [XDeclaredButNotUsed]
+.......
+/home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim(64, 6) Hint: 'dataToJsonValue' is declared but not used [XDeclaredButNotUsed]
+/home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim(26, 43) Warning: imported and not used: 'base64' [UnusedImport]
+CC: crossing_state
+CC: system/exceptions.nim
+CC: std/private/digitsutils.nim
+CC: std/assertions.nim
+CC: std/private/dragonbox.nim
+CC: std/formatfloat.nim
+CC: std/objectdollar.nim
+CC: system/dollars.nim
+CC: std/typedthreads.nim
+CC: std/syncio.nim
+CC: system.nim
+CC: parseutils.nim
+CC: math.nim
+CC: algorithm.nim
+CC: unicode.nim
+CC: strutils.nim
+CC: std/private/oscommon.nim
+CC: std/private/ospaths2.nim
+CC: options.nim
+CC: times.nim
+CC: std/envvars.nim
+CC: std/cmdline.nim
+CC: os.nim
+CC: parseopt.nim
+CC: hashes.nim
+CC: tables.nim
+CC: streams.nim
+CC: lexbase.nim
+CC: parsejson.nim
+CC: json.nim
+CC: base64.nim
+CC: results-0.5.1-0000000000000000000000000000000000000002/results.nim
+CC: codetracer_ctfs/sha256.nim
+CC: codetracer_ctfs/live_page.nim
+CC: codetracer_ctfs/types.nim
+CC: codetracer_ctfs/base40.nim
+CC: codetracer_ctfs/interning_set.nim
+CC: codetracer_ctfs/container.nim
+CC: codetracer_ctfs/member_view.nim
+CC: codetracer_ctfs/variable_record_table.nim
+CC: codetracer_trace_types.nim
+CC: codetracer_trace_writer/varint.nim
+CC: codetracer_trace_writer/uuid_v7.nim
+CC: codetracer_trace_writer/meta_dat.nim
+CC: codetracer_trace_writer/entry_identity.nim
+CC: codetracer_trace_writer/interning_table.nim
+CC: codetracer_ctfs/zstd_bindings.nim
+CC: codetracer_ctfs/chunk_cache.nim
+CC: codetracer_trace_writer/record_chunk.nim
+CC: codetracer_trace_writer/step_encoding.nim
+CC: codetracer_trace_writer/exec_stream.nim
+CC: codetracer_trace_writer/cbor.nim
+CC: codetracer_trace_writer/value_stream.nim
+CC: codetracer_trace_writer/call_stream.nim
+CC: codetracer_trace_writer/io_event_stream.nim
+CC: codetracer_trace_writer/global_line_index.nim
+CC: codetracer_ctfs/compact.nim
+CC: codetracer_trace_writer/new_trace_reader.nim
+CC: codetracer_trace_writer/meta_flags_json.nim
+CC: codetracer_trace_writer/source_reload_json.nim
+CC: sets.nim
+CC: codetracer_ctfs/cow_btree.nim
+CC: codetracer_trace_writer/corrmark_builder.nim
+CC: codetracer_trace_writer/span_stream.nim
+CC: codetracer_trace_writer/multi_stream_writer.nim
+CC: codetracer_trace_writer/unsigned_json.nim
+CC: codetracer_trace_writer/streamed_json.nim
+CC: codetracer_trace_writer/full_document_json.nim
+CC: native_decoder.nim
+CC: codetracer_ct_print.nim
+Hint:  [Link]
+Hint: mm: arc; threads: on; opt: speed; options: -d:release
+102804 lines; 10.971s; 271.242MiB peakmem; proj: /home/user/codetracer-trace-format-nim/src/codetracer_ct_print.nim; out: /home/user/codetracer-trace-format-nim/ct-print [SuccessX]
+cargo test --locked
+   Compiling bitflags v2.11.0
+   Compiling zstd-sys v2.0.16+zstd.1.5.7
+   Compiling ring v0.17.14
+   Compiling untrusted v0.9.0
+   Compiling capnp v0.24.1
+   Compiling solana-instructions-sysvar v4.0.0
+   Compiling solana-transaction-context v4.3.2
+   Compiling openssl v0.10.76
+   Compiling solana-program-runtime v4.3.2
+   Compiling solana-packet v4.3.0
+   Compiling native-tls v0.2.18
+   Compiling solana-syscalls v4.3.2
+   Compiling solana-compute-budget v4.3.2
+   Compiling capnpc v0.24.1
+   Compiling webpki-roots v1.0.9
+   Compiling solana-bpf-loader-program v4.3.2
+   Compiling codetracer_trace_format_capnp v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_format_capnp)
+   Compiling webpki-roots v0.26.11
+   Compiling solana-compute-budget-instruction v4.3.2
+   Compiling solana-vote-program v4.3.2
+   Compiling solana-system-program v4.3.2
+   Compiling solana-zk-elgamal-proof-program v4.3.2
+   Compiling tokio-native-tls v0.3.1
+   Compiling solana-secp256r1-program v3.0.0
+   Compiling agave-transaction-view v6.1.0
+   Compiling solana-compute-budget-program v4.3.2
+   Compiling rustls v0.23.37
+   Compiling solana-zk-token-proof-program v4.3.2
+   Compiling tower-http v0.6.8
+   Compiling agave-precompiles v4.3.2
+   Compiling hyper-tls v0.6.0
+   Compiling solana-builtins v4.3.2
+   Compiling solana-runtime-transaction v4.3.2
+   Compiling urlencoding v2.1.3
+   Compiling reqwest v0.12.28
+   Compiling litesvm v0.18.1
+   Compiling rustls-webpki v0.103.10
+   Compiling linux-raw-sys v0.12.1
+   Compiling codetracer_trace_format_cbor_zstd v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_format_cbor_zstd)
+   Compiling fscommon v0.1.1
+   Compiling rustix v1.1.4
+   Compiling fastrand v2.3.0
+   Compiling ureq v2.12.1
+   Compiling tempfile v3.27.0
+   Compiling zstd-safe v7.3.0
+   Compiling codetracer_trace_writer_nim v0.1.0 (/home/user/codetracer-trace-format/codetracer_trace_writer_nim)
+   Compiling zstd v0.13.3
+   Compiling zeekstd v0.6.2
+   Compiling codetracer_ctfs v0.1.0 (/home/user/codetracer-trace-format/codetracer_ctfs)
+   Compiling codetracer_trace_writer v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_writer)
+   Compiling codetracer_trace_reader v0.19.0 (/home/user/codetracer-trace-format/codetracer_trace_reader)
+   Compiling codetracer-solana-recorder v0.1.0 (/home/user/codetracer-solana-recorder)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 05s
+     Running unittests src/lib.rs (target/debug/deps/codetracer_solana_recorder-94508f6bb5e80fd6)
+
+running 23 tests
+test recorder::source_path_tests::bare_lib_rs_is_third_party_after_remap ... ok
+test recorder::source_path_tests::cargo_registry_is_third_party ... ok
+test recorder::source_path_tests::platform_tools_rust_library_is_third_party ... ok
+test recorder::source_path_tests::relative_user_crate_source_is_not_third_party ... ok
+test recorder::source_path_tests::rustlib_src_is_third_party ... ok
+test recorder::source_path_tests::user_crate_source_is_not_third_party ... ok
+test register_trace::tests::parse_bad_length ... ok
+test register_trace::tests::parse_empty ... ok
+test register_trace::tests::parse_single_row ... ok
+test sbf_memory::tests::reads_outside_any_region_are_refused ... ok
+test sbf_memory::tests::replays_immediate_and_register_stores ... ok
+test recorder::source_path_tests::source_model_loads_via_resolver_against_relative_dwarf_path ... ok
+test recorder::source_path_tests::relative_dwarf_path_resolves_against_elf_crate_root ... ok
+test source_debug::tests::a_program_without_dwarf_has_no_line_table ... ok
+test source_debug::tests::a_deploy_program_names_its_unstripped_build ... ok
+test source_debug::tests::a_dependency_s_relative_file_resolves_through_its_crate_s_dep_info ... ok
+test source_debug::tests::dep_info_resolves_a_cwd_relative_path ... ok
+test syscalls::tests::register_populates_loader_without_collisions ... ok
+test syscalls::tests::assembled_program_calling_sol_log_runs_through_recorder_loader ... ok
+test tracer_trait::tests::test_noop_tracer_default_methods ... ok
+test tracer_trait::tests::test_noop_tracer_is_zero_size ... ok
+test source_debug::tests::a_standard_library_file_resolves_to_the_platform_tools_rust_src ... ok
+test tracer_trait::tests::bench_noop_overhead ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/main.rs (target/debug/deps/codetracer_solana_recorder-75a68097f9511402)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/test_account_decoder.rs (target/debug/deps/test_account_decoder-62e21c641e059dd9)
+
+running 19 tests
+test test_borsh_decode_pubkey ... ok
+test test_anchor_account_decode ... ok
+test test_borsh_decode_bool ... ok
+test test_borsh_decode_string ... ok
+test test_borsh_decode_u64 ... ok
+test test_anchor_idl_parsing ... ok
+test test_realistic_empty_account ... ok
+test test_realistic_display_formatting ... ok
+test test_pubkey_display_is_standard_base58 ... ok
+test test_realistic_greeting_account ... ok
+test test_realistic_escrow_account ... ok
+test test_realistic_large_values ... ok
+test test_realistic_multi_account_program ... ok
+test test_realistic_staking_account_with_vec ... ok
+test test_realistic_token_account ... ok
+test test_realistic_truncated_account_data ... ok
+test test_remaining_is_the_unread_tail ... ok
+test test_realistic_unknown_account_name ... ok
+test test_decoded_to_value_record ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+
+     Running tests/test_cli.rs (target/debug/deps/test_cli-6f3f744a3d11894e)
+
+running 12 tests
+test help_succeeds_and_mentions_name ... ok
+test record_nonexistent_file_fails ... ok
+test record_rejects_invalid_elf ... ok
+test record_rejects_elf_magic_only ... ok
+test record_rejects_missing_regs_file ... ok
+test test_env_disabled_skips_recording ... ok
+test test_help_mentions_ct_print ... ok
+test test_format_flag_rejected_by_clap ... ok
+test version_succeeds_and_contains_version ... ok
+test test_no_format_flag_in_help ... ok
+test test_env_out_dir_used_when_flag_omitted ... ok
+test test_recorded_trace_via_ct_print_json ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.64s
+
+     Running tests/test_column_aware_steps.rs (target/debug/deps/test_column_aware_steps-738a41e12aa41258)
+
+running 2 tests
+test test_column_aware_flag_set_when_no_columns_provided ... ok
+test test_multi_statement_line_surfaces_distinct_columns ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+     Running tests/test_comprehensive.rs (target/debug/deps/test_comprehensive-e84bc7a6273c9eba)
+
+running 47 tests
+test test_account_decode_nested_struct_flat ... ok
+test test_account_decode_all_primitives ... ok
+test test_account_decode_counter_state ... ok
+test test_account_decode_truncated_data ... ok
+test test_account_decode_unknown_name ... ok
+test test_account_decode_empty_vec ... ok
+test test_account_decode_vec_of_u64 ... ok
+test test_borsh_decoder_insufficient_data ... ok
+test test_borsh_decoder_skip_overflow ... ok
+test test_borsh_decoder_string_length_overflow ... ok
+test test_borsh_decoder_vec_decode ... ok
+test test_cpi_repeated_calls ... ok
+test test_arithmetic_register_patterns ... ok
+test test_cpi_return_value_propagation ... ok
+test test_cpi_skip_level_return ... ok
+test test_cpi_unknown_program ... ok
+test test_cpi_nested_three_programs ... ok
+test test_cpi_large_multi_program_trace ... ok
+test test_decoded_value_display ... ok
+test test_decoded_fields_to_struct_record ... ok
+test test_cpi_single_call_to_system_program ... ok
+test test_empty_trace ... ok
+test test_error_path_custom_error_code ... ok
+test test_cpi_with_multiple_accounts ... ok
+test test_error_path_panic_abort ... ok
+test test_error_path_missing_signature ... ok
+test test_inline_function_same_line ... ok
+test test_macro_expansion_multiple_instructions ... ok
+test test_memory_access_register_patterns ... ok
+test test_function_call_return_pc_jumps ... ok
+test test_program_registry_first_match ... ok
+test test_regs_invalid_length ... ok
+test test_regs_roundtrip ... ok
+test test_noop_tracer_large_trace ... ok
+test test_nested_function_calls ... ok
+test test_replay_snapshots_produces_trace ... ok
+test test_multiple_source_files ... ok
+test test_single_instruction_trace ... ok
+test test_syscall_register_patterns ... ok
+test test_unmapped_pcs_are_skipped ... ok
+test test_tracer_trait_syscall_recording ... ok
+test test_trace_output_valid_json ... ok
+test test_variable_tracking_locals ... ok
+test test_variable_tracking_function_params ... ok
+test test_variable_tracking_pc_progression ... ok
+test test_variable_tracking_return_value ... ok
+test test_variable_tracking_stack_pointer ... ok
+
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.62s
+
+     Running tests/test_cpi.rs (target/debug/deps/test_cpi-386716a8f8847faf)
+
+running 7 tests
+test test_cpi_detector_call ... ok
+test test_cpi_into_an_unregistered_program ... ok
+test test_cpi_detector_same_program ... ok
+test test_cpi_detector_return ... ok
+test test_program_registry_lookup ... ok
+test test_cpi_nested_calls ... ok
+test test_cpi_trace_output ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests/test_cpi_execution.rs (target/debug/deps/test_cpi_execution-5cca45eba7f8be13)
+
+running 5 tests
+test test_nested_cpi_with_real_boundaries ... ok
+test test_cpi_detection_with_real_function_boundaries ... ok
+test test_cpi_call_depth_accuracy_with_real_ranges ... ok
+test test_cpi_trace_event_ordering ... ok
+test test_record_with_cpi_using_real_boundaries ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+
+     Running tests/test_dependency_sources.rs (target/debug/deps/test_dependency_sources-6154137755ca3b8c)
+
+running 1 test
+test a_program_with_dependencies_steps_through_real_files ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.33s
+
+     Running tests/test_dev_shell_toolchains.rs (target/debug/deps/test_dev_shell_toolchains-392e57163b10ef42)
+
+running 2 tests
+test cargo_build_sbf_succeeds_in_the_dev_shell_environment ... ok
+test host_cargo_build_does_not_link_with_bundled_rust_lld ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.48s
+
+     Running tests/test_dwarf.rs (target/debug/deps/test_dwarf-7792424ef848b5bf)
+
+running 21 tests
+test test_dwarf_parser_on_real_binary ... ok
+test test_dwarf_parser_multiple_locations ... ok
+test test_dwarf_parser_address_formula_no_panic ... ok
+test test_dwarf_parser_rejects_empty ... ok
+test test_dwarf_parser_rejects_non_elf ... ok
+test test_dwarf_parser_out_of_range_pc ... ok
+test test_dwarf_parser_rejects_random_bytes ... ok
+test test_dwarf_parser_rejects_truncated_magic ... ok
+test test_dwarf_parser_resolves_source_locations ... ok
+test test_find_functions_address_lookup ... ok
+test test_find_functions_all_have_valid_ranges ... ok
+test test_find_functions_contains_main ... ok
+test test_find_functions_rejects_non_elf ... ok
+test test_function_boundary_debug ... ok
+test test_function_boundary_equality_and_clone ... ok
+test test_source_location_clone ... ok
+test test_source_location_debug ... ok
+test test_find_functions_multiple_distinct ... ok
+test test_source_location_equality ... ok
+test test_find_functions_on_real_binary ... ok
+test test_dwarf_integration_with_recorder ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests/test_execution_trace.rs (target/debug/deps/test_execution_trace-fa9820407d8f07b8)
+
+running 4 tests
+test test_register_trace_roundtrip_with_dwarf ... ok
+test test_real_elf_dwarf_source_mapping_pipeline ... ok
+test test_real_elf_function_boundaries_in_trace ... ok
+test test_dwarf_line_fidelity_per_location ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.43s
+
+     Running tests/test_onchain_replay.rs (target/debug/deps/test_onchain_replay-945f1566179c47eb)
+
+running 15 tests
+test test_a_check_with_nothing_to_compare_fails ... ok
+test test_a_cpi_target_appears_in_the_trace ... ok
+test test_a_refused_transaction_stops_the_replay_holding_what_it_writes ... ok
+test test_an_account_the_replay_does_not_hold_refuses_execution ... ok
+test test_a_stale_prestate_replay_is_caught_as_divergent ... ok
+test test_a_lookup_table_the_replay_does_not_hold_refuses_execution ... ok
+test test_an_inner_instruction_divergence_names_the_differing_byte ... ok
+test test_an_sbf_invocation_without_its_register_trace_is_caught ... ok
+test test_a_trace_rebuilt_from_its_bundle_is_byte_identical ... ok
+test test_divergence_causes_are_classified_not_merely_counted ... ok
+test test_the_trace_follows_the_vm_and_its_cpis ... ok
+test test_the_real_vm_reproduces_every_recorded_execution_fact ... ok
+test test_the_vm_path_test_fails_when_the_vm_path_breaks ... ok
+test test_the_clock_is_the_slots_clock_time_not_its_block_time ... ok
+test test_the_pinned_corpus_replays_to_match ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.52s
+
+     Running tests/test_oracle_verdicts.rs (target/debug/deps/test_oracle_verdicts-980dc34fdcf10ad8)
+
+running 15 tests
+test test_a_replay_agreeing_on_every_fact_matches ... ok
+test test_a_wrong_starting_state_is_a_prestate_divergence ... ok
+test test_a_verdict_serializes_as_a_verdicts_jsonl_record ... ok
+test test_a_truncated_log_is_compared_up_to_the_truncation ... ok
+test test_an_account_the_replay_lacks_has_zero_lamports ... ok
+test test_an_empty_record_is_unchecked ... ok
+test test_balances_name_the_first_differing_account ... ok
+test test_an_inner_instruction_difference_names_the_differing_part ... ok
+test test_each_execution_fact_alone_makes_an_execution_divergence ... ok
+test test_no_record_or_a_malformed_record_is_unchecked ... ok
+test test_the_error_is_compared_in_the_chains_encoding ... ok
+test test_inner_instructions_are_placed_under_their_top_level_index ... ok
+test test_facts_the_record_lacks_are_listed_not_compared ... ok
+test test_return_data_is_compared_by_program_and_bytes ... ok
+test test_token_balances_compare_the_amount_field ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/test_path_tables.rs (target/debug/deps/test_path_tables-80b2bce7f7281264)
+
+running 2 tests
+test cpi_callee_and_primary_each_keep_their_own_table ... ok
+test crate_relative_dwarf_paths_are_one_record_per_file ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+     Running tests/test_per_program_ct_print_full.rs (target/debug/deps/test_per_program_ct_print_full-9ce5d8effbd1643d)
+
+running 31 tests
+test test_account_processing_test_via_ct_print_full ... ok
+test test_anchor_program_handler_name_resolved ... ok
+test test_account_processing_test_records_registers_not_account_struct ... ok
+test test_anchor_program_test_via_ct_print_full ... ok
+test test_collections_test_records_registers_not_inferred_values ... ok
+test test_collections_test_via_ct_print_full ... ok
+test test_control_flow_test_emits_msg_io_event ... ok
+test test_control_flow_test_via_ct_print_full ... ok
+test test_cpi_invoke_signed_source_model_pin ... ok
+test test_cpi_invoke_signed_test_via_ct_print_full ... ok
+test test_declare_id_entrypoint_test_via_ct_print_full ... ok
+test test_error_paths_test_emits_error_io_event ... ok
+test test_error_paths_test_via_ct_print_full ... ok
+test test_instruction_enum_dispatch_test_via_ct_print_full ... ok
+test test_instruction_enum_dispatch_records_registers_not_inferred_variant ... ok
+test test_memory_borrow_test_via_ct_print_full ... ok
+test test_msg_format_args_are_not_interpolated ... ok
+test test_msg_format_args_test_via_ct_print_full ... ok
+test test_msg_log_test_via_ct_print_full ... ok
+test test_msg_log_test_emits_three_io_events ... ok
+test test_iterator_closures_test_via_ct_print_full ... ok
+test test_nested_struct_test_via_ct_print_full ... ok
+test test_nested_calls_test_via_ct_print_full ... ok
+test test_nested_calls_test_call_names_resolved_via_dwarf ... ok
+test test_pda_derivation_test_bump_recorded_seeds_not_inferred ... ok
+test test_result_error_propagation_test_via_ct_print_full ... ok
+test test_sol_log_data_compute_test_via_ct_print_full ... ok
+test test_signer_owner_validation_test_via_ct_print_full ... ok
+test test_step_count_helper_matches_counts_field ... ok
+test test_spl_token_transfer_test_via_ct_print_full ... ok
+test test_sysvar_clock_rent_test_via_ct_print_full ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.63s
+
+     Running tests/test_replay.rs (target/debug/deps/test_replay-3afe042cbd5a693c)
+
+running 11 tests
+test test_replay_handles_rpc_error ... ok
+test test_replay_extracts_program_ids ... ok
+test test_replay_extracts_instruction_data ... ok
+test test_replay_identifies_accounts ... ok
+test test_rpc_client_decodes_account_data ... ok
+test test_rpc_client_handles_null_account ... ok
+test test_rpc_client_parses_empty_instructions ... ok
+test test_rpc_client_parses_failed_transaction ... ok
+test test_rpc_client_parses_transaction ... ok
+test test_rpc_client_parses_versioned_transaction ... ok
+test test_rpc_client_parses_account ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/test_source_level_fidelity.rs (target/debug/deps/test_source_level_fidelity-092635845c877fab)
+
+running 10 tests
+test local_a_is_read_from_its_stack_slot ... ok
+test compute_is_recorded_as_a_frame_called_from_main ... ok
+test no_machine_registers_are_recorded_as_variables ... ok
+test step_paths_are_the_real_source_files ... ok
+test steps_follow_the_program_lines_in_their_functions ... ok
+test the_stripped_deploy_copy_records_the_same_source_steps ... ok
+test copies_kept_by_the_compiler_are_read_with_their_values ... ok
+test the_traced_values_are_the_ones_the_program_asserts ... ok
+test b_and_c_are_recorded_exactly_when_dwarf_describes_them ... ok
+test unmapped_helper_exit_preserves_call_stack_and_post_store_locals ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.54s
+
+     Running tests/test_tracer.rs (target/debug/deps/test_tracer-eecee4a3b73abf01)
+
+running 6 tests
+test test_sbpf_register_trace_parsing ... ok
+test test_sbpf_variable_extraction ... ok
+test test_no_source_text_locals_are_emitted_even_when_source_exists ... ok
+test test_sbpf_step_events ... ok
+test test_sbpf_source_mapping ... ok
+test test_solana_trace_3file_output ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+
+     Running tests/test_tracer_trait.rs (target/debug/deps/test_tracer_trait-330c7a65f7e78f4b)
+
+running 8 tests
+test test_noop_tracer_zero_size ... ok
+test test_noop_tracer_callable ... ok
+test test_replay_snapshots_through_noop ... ok
+test test_register_trace_tracer_output ... ok
+test test_replay_snapshots_through_register_tracer ... ok
+test test_tracer_trait_polymorphism ... ok
+test test_codetracer_tracer_records_steps ... ok
+test test_codetracer_tracer_records_syscalls ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+
+   Doc-tests codetracer_solana_recorder
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+bash tests/verify-cli-convention-no-silent-skip.sh
+ok: '--format' absent from top-level --help
+ok: 'CODETRACER_FORMAT' absent from top-level --help
+ok: '--help' present in top-level --help
+ok: '--version' present in top-level --help
+ok: 'ct print' present in top-level --help
+ok: '--format' absent from record --help
+ok: 'CODETRACER_FORMAT' absent from record --help
+ok: '--out-dir' present in record --help
+ok: '--format' absent from replay --help
+ok: 'CODETRACER_FORMAT' absent from replay --help
+ok: '--out-dir' present in replay --help
+ok: 'codetracer-solana-recorder' present in --version output
+ok: CODETRACER_SOLANA_RECORDER_OUT_DIR referenced in src/
+ok: CODETRACER_SOLANA_RECORDER_DISABLED referenced in src/
+verify-cli-convention-no-silent-skip: all checks passed
+--- end output ---
+exit   : 0
+end    : 2026-12-12T09:40:06Z
+duration: 509s
+
+=== NOT RUN HERE (named, with the reason; see CI MATRIX LEGS above)
+- ci.yml lint-and-test on linux-arm64 and macos-arm64: no such host in this container.
+- ci-reprobuild.yml, all 5 legs (repro build / repro test): needs the reprobuild engine (org pin 7925def1, v0.2.38)
+  from the org binary cache or pin prerelease, materialized by setup-dev-env's reprobuild flavor
+  (dev-exec = `repro exec <root> -- ...`) with a CI GitHub-App token; not reproducible here. Windows/arm64/macOS
+  legs additionally need those hosts.
+- cross-repo-tests.yml wdio-integration: builds codetracer and the VS Code extension and runs WDIO e2e under xvfb on
+  the self-hosted NixOS runner with the CI token; out of scope for this container.
+- publish-*.yml (6 workflows): release-only (tag v* / dispatch), not landing gates.
+- just build-release / build-package / verify-package: not part of the declared gate (no CI job runs them).
+=== END OF GATE LOG
