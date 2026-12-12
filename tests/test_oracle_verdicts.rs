@@ -161,6 +161,36 @@ fn test_no_record_or_a_malformed_record_is_unchecked() {
 }
 
 #[test]
+fn test_an_empty_record_is_unchecked() {
+    // `{}` is a record that carries no fact. A missing `err` does not say the
+    // transaction succeeded, nor a missing `returnData` that it set none, so
+    // nothing is compared, whatever the replay did: succeeded without return
+    // data, failed, or set some.
+    let mut quiet = exec();
+    quiet.return_data = None;
+    let mut erred = exec();
+    erred.error = Some(TransactionError::AccountInUse);
+    for e in [quiet, erred, exec()] {
+        let v = oracle::check(&e, Some(&json!({})));
+        assert_eq!(v.status, Status::Unchecked, "{:?}", v.facts);
+        assert_eq!(v.cause, None);
+        assert!(v.facts.is_empty(), "{:?}", v.facts);
+        assert_eq!(v.not_compared, ALL_FACTS);
+    }
+
+    // A record lacking only `err` is compared on the rest, and lists the
+    // result as not compared instead of reading its absence as success.
+    let mut m = meta();
+    m.as_object_mut().unwrap().remove("err");
+    let mut e = exec();
+    e.error = Some(TransactionError::AccountInUse);
+    let v = oracle::check(&e, Some(&m));
+    assert_eq!(v.not_compared, ["err"], "{:?}", v.facts);
+    assert!(v.facts.iter().all(|f| f.name != "err"), "err compared");
+    assert_eq!(v.status, Status::Match, "{:?}", v.facts);
+}
+
+#[test]
 fn test_each_execution_fact_alone_makes_an_execution_divergence() {
     let m = meta();
     let mut cases: Vec<(&str, TxExecution)> = Vec::new();

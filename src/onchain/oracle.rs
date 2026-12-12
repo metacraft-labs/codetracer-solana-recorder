@@ -128,19 +128,25 @@ pub fn check(exec: &TxExecution, meta: Option<&Value>) -> Verdict {
 
     // ── post-facts: did it execute as the chain did? ───────────────────────
     let mut execution_ok = true;
-    let chain_err = &meta["err"];
-    let ours_err = exec
-        .error
-        .as_ref()
-        .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
-        .unwrap_or(Value::Null);
-    let ok = *chain_err == ours_err;
-    execution_ok &= ok;
-    facts.push(fact(
-        "err",
-        ok,
-        (!ok).then(|| format!("chain {chain_err}, replay {ours_err}")),
-    ));
+    // The cluster records a success as `err: null`. A record without the
+    // member does not say how the transaction ended.
+    match meta.get("err") {
+        Some(chain_err) => {
+            let ours_err = exec
+                .error
+                .as_ref()
+                .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
+                .unwrap_or(Value::Null);
+            let ok = *chain_err == ours_err;
+            execution_ok &= ok;
+            facts.push(fact(
+                "err",
+                ok,
+                (!ok).then(|| format!("chain {chain_err}, replay {ours_err}")),
+            ));
+        }
+        None => not_compared.push("err"),
+    }
 
     match meta["computeUnitsConsumed"].as_u64() {
         Some(cu) => {
@@ -237,9 +243,12 @@ pub fn check(exec: &TxExecution, meta: Option<&Value>) -> Verdict {
         None => not_compared.push("innerInstructions"),
     }
 
-    // Return data: the cluster omits the member when none was set.
+    // Return data, checked last: the cluster omits the member when none was
+    // set, but an absence says so only in a record that carries another fact.
     let chain_rd = &meta["returnData"];
-    if chain_rd.is_null() {
+    if chain_rd.is_null() && facts.is_empty() {
+        not_compared.push("returnData");
+    } else if chain_rd.is_null() {
         let ok = exec.return_data.is_none();
         execution_ok &= ok;
         facts.push(fact(
