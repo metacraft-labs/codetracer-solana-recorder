@@ -15,6 +15,7 @@ build-decoder:
 
 test: build-decoder
   cargo test --locked
+  bash tests/verify-absent-toolchain-fails-loudly.sh
   bash tests/verify-cli-convention-no-silent-skip.sh
 
 t: test
@@ -24,6 +25,12 @@ test-rust:
 
 verify-cli-convention:
   bash tests/verify-cli-convention-no-silent-skip.sh
+
+# The SBF-toolchain tests fail loudly, naming `cargo-build-sbf`, when it is not
+# on PATH, and the same tests pass when it is
+# (test_an_absent_toolchain_fails_loudly). `just test` runs it too.
+verify-absent-toolchain:
+  bash tests/verify-absent-toolchain-fails-loudly.sh
 
 lint:
   cargo fmt --check
