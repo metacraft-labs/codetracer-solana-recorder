@@ -24,16 +24,26 @@
 #   6  an ambient NIX_FLAKE_OVERRIDE_INPUTS at verify time                -> refused: overrideEnv
 #   7  the binding file deleted                                           -> refused: no binding
 #   8  a sibling that newly matches a flake input appears                 -> refused: overrides
+# THE DECISION BEFORE `direnv exec` (scripts/verify-nim-env-before-exec.sh, what build-decoder runs):
+#   9  CI=true without SOLANA_CI_PYTHON                                   -> refused: NIM_ENV_NOT_VERIFIED
+#  10  GITHUB_ACTIONS=true without SOLANA_CI_PYTHON                       -> refused: NIM_ENV_NOT_VERIFIED
+#  11  CI=true with SOLANA_CI_PYTHON and an intact binding                -> verified, passes
+#  12  CI=true with SOLANA_CI_PYTHON and the binding gone                 -> refused: no binding
+#  13  outside CI, a checkout that was authorized, then a .env added      -> refused: dotenv
+#   D  control: outside CI, never authorized (a developer)                -> passes, and says so
 #
 # MUTATIONS, measured 2026-12-19 against this script: each removes one piece of the binding and
 # turns exactly the arm named red (the unmutated script passes all of them):
 #   .env not bound -> 1; plugin bytes not hashed -> 3; sibling tracked content not hashed -> 4;
 #   no override discovery -> P's binding check, 4, 5, 8; a missing binding exits 0 instead of
 #   refusing -> 7; a .env setting NIX_FLAKE_OVERRIDE_* accepted -> 2; sibling HEAD not recorded -> 5.
+#   And in the guard: the CI refusal removed -> 9 and 10; verifying a present binding outside CI
+#   removed -> 13.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$ROOT/scripts/allow-declared-nim-env.py"
+GUARD="$ROOT/scripts/verify-nim-env-before-exec.sh"
 PLUGIN_URL="https://direnv-flake-overrides.blocksense.network/plugin"
 PLUGIN_SRI="sha256-CMc2XpOI2l3pi9j+GKjjInH0AG9lcw4Pzapi0iM1sNI="
 
@@ -93,7 +103,7 @@ g "$N" init -q && g "$N" add -A && g "$N" commit -qm nim
 REV="$(g "$N" rev-parse HEAD)"
 
 # --- the recorder: the subject script and an owning lock naming that revision ----------------
-R="$W/recorder"; mkdir -p "$R/scripts"; cp "$SCRIPT" "$R/scripts/"
+R="$W/recorder"; mkdir -p "$R/scripts"; cp "$SCRIPT" "$GUARD" "$R/scripts/"
 printf '[lock]\n[[lock.deps]]\nname = "codetracer-trace-format-nim"\nrevision = "%s"\nintegrity = "git-sha1:%s"\n' "$REV" "$REV" > "$R/repro.lock"
 
 export SOLANA_CI_GIT="$GIT" SOLANA_CI_DIRENV="$DIRENV" SOLANA_CI_NIM_ENV_BINDING="$W/binding.json"
@@ -149,6 +159,25 @@ mv "$W/binding.bak" "$W/binding.json"
 mkdir -p "$W/nim-results" && printf '{ outputs = _: { }; }\n' > "$W/nim-results/flake.nix"
 g "$W/nim-results" init -q && g "$W/nim-results" add -A && g "$W/nim-results" commit -qm results
 refused_naming "8 a newly substituted sibling is refused" "overrides"
+
+# --- the decision before `direnv exec`: in CI the binding is always verified ---------------------
+rm -rf "$W/nim-results"; reauthorize
+guard() { env -u CI -u GITHUB_ACTIONS -u SOLANA_CI_PYTHON "$@" bash "$R/scripts/verify-nim-env-before-exec.sh" >"$W/out" 2>&1; }
+guard_refused() { # <arm> <needle> <env assignments...>
+  local arm="$1" needle="$2"; shift 2
+  if guard "$@"; then bad "$arm: the guard PASSED (must refuse)"; elif grep -q -- "$needle" "$W/out"; then ok "$arm"; else bad "$arm: refused, but not naming '$needle': $(tail -1 "$W/out")"; fi
+}
+guard_refused "9 CI=true without SOLANA_CI_PYTHON is refused, not skipped" "NIM_ENV_NOT_VERIFIED" CI=true
+guard_refused "10 GITHUB_ACTIONS=true without SOLANA_CI_PYTHON is refused, not skipped" "NIM_ENV_NOT_VERIFIED" GITHUB_ACTIONS=true
+if guard CI=true SOLANA_CI_PYTHON="$(command -v python3)"; then ok "11 CI with SOLANA_CI_PYTHON and an intact binding verifies and passes"; else bad "11 CI with an intact binding: $(tail -1 "$W/out")"; fi
+mv "$W/binding.json" "$W/binding.bak"
+guard_refused "12 CI with SOLANA_CI_PYTHON and no binding is refused" "no sourced-input binding" CI=true SOLANA_CI_PYTHON="$(command -v python3)"
+if guard; then ok "D control: outside CI and never authorized (a developer) passes"; else bad "D control: a developer was refused: $(tail -1 "$W/out")"; fi
+grep -q "not in CI and no binding" "$W/out" && ok "D …and says the check did not run" || bad "D the developer pass is silent"
+mv "$W/binding.bak" "$W/binding.json"
+echo 'FOO=bar' > "$N/.env"
+guard_refused "13 outside CI, an authorized checkout stays bound (.env added)" "dotenv"
+rm -f "$N/.env"
 
 echo
 if [ "$fail" -eq 0 ]; then echo "verify-nim-env-binding: all arms pass"; exit 0; fi

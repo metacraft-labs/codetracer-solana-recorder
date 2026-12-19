@@ -12,17 +12,15 @@ build-release:
 
 # When CI authorized the Nim sibling's .envrc (prepare-ci -> allow-declared-nim-env.py), it also
 # bound everything that .envrc sources: the .env, the flake-overrides plugin, and each sibling
-# checkout the overrides substitute. `--verify` recomputes that binding IMMEDIATELY before the
-# `direnv exec` and refuses, naming the input, on any change. It keys on SOLANA_CI_PYTHON, the
-# variable prepare-ci itself requires, and NOT on the binding file existing: deleting the file
-# must refuse (`no sourced-input binding`), never skip the check. A developer's checkout, where
-# prepare-ci never ran, does not set it and is unaffected.
+# checkout the overrides substitute. scripts/verify-nim-env-before-exec.sh decides, IMMEDIATELY
+# before the `direnv exec`: in CI (CI or GITHUB_ACTIONS set) the binding is always verified, and
+# CI without SOLANA_CI_PYTHON is refused by name, never skipped; outside CI a checkout where
+# prepare-ci ran is verified too, and a developer who never ran it is let through. It keys on the CI
+# markers, not on SOLANA_CI_PYTHON, because the dev shell sets that for everyone.
 build-decoder:
   #!/usr/bin/env bash
   set -euo pipefail
-  if [ -n "${SOLANA_CI_PYTHON:-}" ]; then
-    "$SOLANA_CI_PYTHON" scripts/allow-declared-nim-env.py --verify
-  fi
+  bash scripts/verify-nim-env-before-exec.sh
   cd ../codetracer-trace-format-nim && direnv exec . just build-ct-print
 
 test: build-decoder
