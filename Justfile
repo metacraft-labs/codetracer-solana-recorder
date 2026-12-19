@@ -10,12 +10,25 @@ build:
 build-release:
   cargo build --release --locked
 
+# When CI authorized the Nim sibling's .envrc (prepare-ci -> allow-declared-nim-env.py), it also
+# bound everything that .envrc sources: the .env, the flake-overrides plugin, and each sibling
+# checkout the overrides substitute. `--verify` recomputes that binding IMMEDIATELY before the
+# `direnv exec` and refuses, naming the input, on any change. It keys on SOLANA_CI_PYTHON, the
+# variable prepare-ci itself requires, and NOT on the binding file existing: deleting the file
+# must refuse (`no sourced-input binding`), never skip the check. A developer's checkout, where
+# prepare-ci never ran, does not set it and is unaffected.
 build-decoder:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if [ -n "${SOLANA_CI_PYTHON:-}" ]; then
+    "$SOLANA_CI_PYTHON" scripts/allow-declared-nim-env.py --verify
+  fi
   cd ../codetracer-trace-format-nim && direnv exec . just build-ct-print
 
 test: build-decoder
   cargo test --locked
   bash tests/verify-cli-convention-no-silent-skip.sh
+  bash tests/verify-nim-env-binding.sh
 
 t: test
 
@@ -24,6 +37,12 @@ test-rust:
 
 verify-cli-convention:
   bash tests/verify-cli-convention-no-silent-skip.sh
+
+# The Nim sibling's authorized environment is bound to everything its .envrc sources (.env, the
+# flake-overrides plugin, substituted siblings), and --verify refuses a change. Needs git, direnv,
+# nix, jq and network for the pinned plugin; no cargo.
+verify-nim-env-binding:
+  bash tests/verify-nim-env-binding.sh
 
 lint:
   cargo fmt --check
