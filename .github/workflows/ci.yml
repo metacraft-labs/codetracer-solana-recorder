@@ -28,4 +28,11 @@ jobs:
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-recorder-ci.yml@dev
     with:
       prepare-recipe: prepare-ci
-    secrets: inherit
+    # Only the secrets the shared recorder CI reads. `inherit` would also
+    # hand it the Attic push token, which recorder CI never uses.
+    secrets:
+      CI_TOKEN_PROVIDER_APP_ID: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+      CI_TOKEN_PROVIDER_PRIVATE_KEY: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+      ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
+      MCL_S3_ARTIFACTS_ACCESS_KEY_ID: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
+      MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
