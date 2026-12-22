@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-recorder-ci.yml@dev
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-recorder-ci.yml@651ef50cd7c9b806c1356a6b7a1a70e18e3427d0 # agents
     with:
       prepare-recipe: prepare-ci
     # Only the secrets the shared recorder CI reads. `inherit` would also
