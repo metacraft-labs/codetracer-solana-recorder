@@ -2761,6 +2761,7 @@
           "nixos-modules",
           "flake-utils"
         ],
+        "metacraft-github-actions": "metacraft-github-actions",
         "nix2container": [
           "mcl-blockchain",
           "nixos-modules",
@@ -2784,16 +2785,32 @@
         ]
       },
       "locked": {
-        "lastModified": 1793956704,
-        "narHash": "sha256-AZizjx8b1hTXfPBHLg4giJIrB6nao7NvysFDtgry1q8=",
+        "lastModified": 1796846083,
+        "narHash": "sha256-ddNLudwn8F1ndzYNqy1weRBpoKFev9ZHjVC3WBV8n5s=",
         "owner": "metacraft-labs",
         "repo": "nix-blockchain-development",
-        "rev": "223ddf9b71e9849e73caa0773f5f2b836d086836",
+        "rev": "9b1e136c3007748788f98e5c3a2d19bd6ee787ff",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
         "repo": "nix-blockchain-development",
+        "type": "github"
+      }
+    },
+    "metacraft-github-actions": {
+      "locked": {
+        "lastModified": 1796324692,
+        "narHash": "sha256-CNNqCQ6gXmWpRszOcA2c3LWNoZz6rq0RreDVz/r8PZw=",
+        "owner": "metacraft-labs",
+        "repo": "metacraft-github-actions",
+        "rev": "b10addf052769496028bf5b8e16927f59e96eba5",
+        "type": "github"
+      },
+      "original": {
+        "owner": "metacraft-labs",
+        "ref": "dev",
+        "repo": "metacraft-github-actions",
         "type": "github"
       }
     },

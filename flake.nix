@@ -79,13 +79,21 @@
             }
           else
             fenixToolchain;
+        # nix-blockchain-development exports its `solana` shell, and the
+        # `cargo-build-sbf` package, only where the SBF SDK is packaged
+        # (Linux): a consumer tests for them instead of assuming them, or its
+        # own shell fails to evaluate elsewhere ("attribute 'cargo-build-sbf'
+        # missing" on macOS). Whether macOS should get the SBF SDK at all is
+        # an open decision; until then the macOS shell has no SBF toolchain.
+        sharedSolanaShell = mcl-blockchain.devShells.${system}.solana or null;
+        sbfTool = mcl-blockchain.packages.${system}.cargo-build-sbf or null;
       in
       {
         devShells.default = pkgs.mkShell {
           SOLANA_CI_PYTHON = "${pkgs.python3}/bin/python3";
           SOLANA_CI_GIT = "${pkgs.git}/bin/git";
           SOLANA_CI_DIRENV = "${pkgs.direnv}/bin/direnv";
-          inputsFrom = [ mcl-blockchain.devShells.${system}.solana ];
+          inputsFrom = pkgs.lib.optional (sharedSolanaShell != null) sharedSolanaShell;
           packages = [
             pkgs.direnv
             pkgs.zstd # required by libcodetracer_trace_writer (Nim FFI)
@@ -122,8 +130,11 @@
             # and the cross-repo ``prepare-solana-fixture.sh`` step
             # in codetracer-vscode-extension (which shells into this
             # devShell via ``nix develop -c sh``).
-            mcl-blockchain.packages.${system}.cargo-build-sbf
-          ];
+          ]
+          ++ pkgs.lib.optional (sbfTool != null) sbfTool
+          # The shared shell also brings openssl; where it is absent, declare
+          # it here (Linux keeps the shared shell's, so its shell is unchanged).
+          ++ pkgs.lib.optional (sharedSolanaShell == null) pkgs.openssl;
 
           # `cargo <subcommand>` looks for `cargo-<subcommand>` in
           # `$CARGO_HOME/bin` BEFORE it searches PATH. On any machine with
