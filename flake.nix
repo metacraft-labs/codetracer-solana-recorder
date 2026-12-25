@@ -108,6 +108,12 @@
             pkgs.capnproto
             rustToolchain
             pkgs.pkg-config
+            # `just verify-packaging-sources` (run by `just lint`): python3
+            # runs the `verify-package` recipe and ruby syntax-checks the
+            # Homebrew formula. The check fails rather than skips without
+            # them, so the shell provides them instead of the host.
+            pkgs.python3
+            pkgs.ruby
             # agave-precompiles turns on solana-secp256r1-program's
             # `openssl-vendored` feature unconditionally, so openssl-sys
             # builds OpenSSL from source (openssl-src), and its Configure
