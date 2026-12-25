@@ -96,7 +96,7 @@ jobs:
         # Pinned by full commit, and given no GitHub token and no App key:
         # every repository this job reads (its siblings and the flake's
         # inputs) answers an anonymous read, so nothing here needs one.
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
           env-flavor: reprobuild
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -244,7 +244,7 @@ jobs:
         # Pinned by full commit, and given no GitHub token and no App key:
         # every repository this job reads (its siblings and the flake's
         # inputs) answers an anonymous read, so nothing here needs one.
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
           env-flavor: reprobuild
 
