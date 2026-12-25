@@ -33,7 +33,7 @@ jobs:
   # says so (a public repository always does, whatever the CI_RUNNER_MODE
   # variable says), and on our own runner if not. Our ARM runners were often
   # unavailable, and a leg with no runner waits until the run is cancelled.
-  # That leg goes without the Attic cache, which only speeds up the run.
+  # The leg runs in reprobuild-linux-arm64, which names no secret.
   choose-linux-arm64:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
@@ -43,7 +43,6 @@ jobs:
 
   reprobuild:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    needs: choose-linux-arm64
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
     strategy:
       fail-fast: false
@@ -73,10 +72,6 @@ jobs:
             arch: x64
             runner: [self-hosted, linux, x64]
             tool-provisioning-overrides: "solana-sbf-sdk=nix,zstd-dev=nix"
-          - os: linux
-            arch: arm64
-            runner: eph-linux-arm64
-            tool-provisioning-overrides: "solana-sbf-sdk=nix,zstd-dev=nix"
           - os: macos
             arch: arm64
             runner: eph-macos-arm64
@@ -89,7 +84,7 @@ jobs:
             arch: arm64
             runner: eph-win-arm64
             tool-provisioning-overrides: ""
-    runs-on: ${{ matrix.os == 'linux' && matrix.arch == 'arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
@@ -108,9 +103,150 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           # Read the private cache only: without `attic-cache` nothing is
           # uploaded from this job.
-          # No Attic on the Linux ARM leg (see choose-linux-arm64).
-          attic-token: ${{ !(matrix.os == 'linux' && matrix.arch == 'arm64') && secrets.ATTIC_PULL_TOKEN || '' }}
-          attic-endpoint: ${{ !(matrix.os == 'linux' && matrix.arch == 'arm64') && vars.ATTIC_ENDPOINT || '' }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      - name: Prepare Windows reprobuild runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $clingoRoot = Join-Path $env:RUNNER_TEMP "reprobuild-clingo-5.8.0"
+          $clingoDll = Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Filter clingo.dll -Recurse -File -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if ($null -eq $clingoDll) {
+            Remove-Item -LiteralPath $clingoRoot -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Path $clingoRoot | Out-Null
+            $env:REPROBUILD_CLINGO_ROOT = $clingoRoot
+            python -m pip install --disable-pip-version-check --quiet zstandard==0.23.0
+            python (Join-Path $env:GITHUB_WORKSPACE ".github/scripts/stage_windows_clingo.py")
+            $clingoDll = Get-ChildItem -LiteralPath $clingoRoot -Filter clingo.dll -Recurse -File -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+          }
+          if ($null -eq $clingoDll) {
+            throw "clingo.dll not found under $env:RUNNER_TEMP"
+          }
+
+          Add-Content -Path $env:GITHUB_PATH -Value $clingoDll.DirectoryName
+
+          $reproBin = Join-Path $env:GITHUB_WORKSPACE "reprobuild\build\bin"
+          if (Test-Path -LiteralPath $reproBin -PathType Container) {
+            Copy-Item -LiteralPath $clingoDll.FullName -Destination (Join-Path $reproBin "clingo.dll") -Force
+          }
+
+      - name: Prepare macOS reprobuild sandbox tools
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sandbox="${GITHUB_WORKSPACE}/.reprobuild-sandbox-tools"
+          mkdir -p "${sandbox}/bin"
+          if [ -x /opt/homebrew/bin/bash ]; then
+            ln -sf /opt/homebrew/bin/bash "${sandbox}/bin/sh"
+          elif command -v nix >/dev/null 2>&1; then
+            nix_bash="$(nix shell --accept-flake-config --inputs-from "${GITHUB_WORKSPACE}" nixpkgs#bashInteractive --command bash -lc 'command -v bash')"
+            ln -sf "${nix_bash}" "${sandbox}/bin/sh"
+          else
+            echo "No non-SIP bash available for CT_SANDBOX_TOOLS_DIR" >&2
+            exit 1
+          fi
+          echo "CT_SANDBOX_TOOLS_DIR=${sandbox}" >> "${GITHUB_ENV}"
+
+      - name: repro build
+        # Builds the conventional `build` collection declared in
+        # `repro.nim`. Verifies the primary shipping artefact (the
+        # recorder binary or extension) materialises through the
+        # reprobuild engine identically to `just build`.
+        # reprobuild v0.2.23 refuses `uses:` declarations without an explicit
+        # provisioning mode ("refusing implicit PATH fallback"); this recipe
+        # resolves its tools from the prepared environment's PATH.
+        env:
+          REPRO_TOOL_PROVISIONING_OVERRIDES: ${{ matrix.tool-provisioning-overrides }}
+        run: dev-exec repro build --tool-provisioning=path
+
+      - name: repro test
+        # Materialises the `test` collection.
+        #
+        # Not certifying: no `[certificate_policy]` is enacted in `repro.lock`,
+        # so nothing requires a certificate here.
+        env:
+          REPRO_TOOL_PROVISIONING_OVERRIDES: ${{ matrix.tool-provisioning-overrides }}
+        run: dev-exec repro test --no-certify --tool-provisioning=path
+
+      # Diagnostics on failure. Three things below are load-bearing:
+      #
+      # 1. `include-hidden-files: true`. actions/upload-artifact@v4 defaults this
+      #    input to false, and @actions/glob then skips any entry it traverses whose
+      #    own basename starts with "." (internal-globber.ts:
+      #    `if (options.excludeHiddenFiles && path.basename(item.path).match(/^\./))
+      #    continue`). The old `path: .repro/` made `.repro` itself the search root,
+      #    so it was skipped outright and this step logged
+      #      "No files were found with the provided path: target/ .repro/"
+      #    which `if-no-files-found: ignore` then swallowed. Net effect: the build
+      #    engine's per-action stdio captures -- `<outDir>/build-engine-cache/
+      #    actions/<actionId>.stderr.log`, see repro_build_engine.nim -- have never
+      #    been uploaded from any leg of this workflow, on any platform.
+      # 2. Narrow paths. A whole `.repro/` tree measures ~1.1 GiB (dominated by
+      #    build-engine-cache/monitor-depfiles and dependency-evidence); the failure
+      #    report plus the per-action logs are ~600 KiB. `target/` was dropped: it is
+      #    a build-output tree rather than a log tree, it matches nothing in the Nim
+      #    repos, and where it does match it would permanently mask the warning below.
+      # 3. `if-no-files-found: warn` (the action's own default). This step only runs
+      #    on failure, so a warning costs nothing -- and it is exactly what would have
+      #    surfaced (1) years ago instead of hiding it behind a green step.
+      #
+      # Context, 2026-09: no leg of this workflow is green on ANY platform. Census of
+      # the job records: linux-x64 77 failure / 19 cancelled / 0 success, linux-arm64
+      # 77/19/0, macos-arm64 75/25/0, windows-x64 61/35/0. The only two successes on
+      # record are from 2026-07-06, under the pre-rename job names. The arm64 leg
+      # fails earlier than x64, and x64 fails for an unrelated project-level reason
+      # (`cannot open file: results`, codetracer_ct_print.nim(24, 8)). These
+      # artifacts are the only way to find out why any of it actually fails.
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reprobuild-logs-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            .repro/build/*/build-failure-report.json
+            .repro/build/*/build-engine-cache/actions/
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: warn
+
+  reprobuild-linux-arm64:
+    # The Linux ARM leg, on the runner choose-linux-arm64 picks. This job
+    # names no secret, so that runner is sent none: no Attic token and no
+    # private substituters. Its steps are otherwise reprobuild's.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: choose-linux-arm64
+    permissions:
+      contents: read
+    name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test
+    strategy:
+      fail-fast: false
+      matrix:
+        # tool-provisioning-overrides: see the reprobuild job's matrix.
+        include:
+          - os: linux
+            arch: arm64
+            tool-provisioning-overrides: "solana-sbf-sdk=nix,zstd-dev=nix"
+    runs-on: ${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup dev env (reprobuild flavor)
+        # setup-dev-env clones the siblings listed in .github/sibling-repos
+        # (codetracer-trace-format, codetracer-trace-format-nim, nim-stew,
+        # nim-results) at the revisions repro.lock pins before materialising
+        # the env.
+        # Pinned by full commit, and given no GitHub token and no App key:
+        # every repository this job reads (its siblings and the flake's
+        # inputs) answers an anonymous read, so nothing here needs one.
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
+        with:
+          env-flavor: reprobuild
 
       - name: Prepare Windows reprobuild runtime
         if: runner.os == 'Windows'
