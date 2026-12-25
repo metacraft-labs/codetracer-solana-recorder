@@ -25,6 +25,7 @@ concurrency:
 
 jobs:
   ci:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-recorder-ci.yml@651ef50cd7c9b806c1356a6b7a1a70e18e3427d0 # agents
     with:
       prepare-recipe: prepare-ci
