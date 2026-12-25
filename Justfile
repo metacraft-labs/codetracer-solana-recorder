@@ -25,6 +25,7 @@ build-decoder:
 
 test: build-decoder
   cargo test --locked
+  bash tests/verify-absent-toolchain-fails-loudly.sh
   bash tests/verify-cli-convention-no-silent-skip.sh
   bash tests/verify-nim-env-binding.sh
 
@@ -37,6 +38,14 @@ test-rust:
 # ci-test-audit: covered-by test and lint (both run this script)
 verify-cli-convention:
   bash tests/verify-cli-convention-no-silent-skip.sh
+
+# The SBF-toolchain tests fail loudly, naming `cargo-build-sbf`, when it is not
+# on PATH (never passing by returning early, never ignored), and the same tests
+# pass when it is. Needs cargo-build-sbf on PATH (the dev shell); it fails, never
+# skips, without it.
+# ci-test-audit: covered-by test (it runs this script)
+verify-absent-toolchain:
+  bash tests/verify-absent-toolchain-fails-loudly.sh
 
 # The Nim sibling's authorized environment is bound to everything its .envrc sources (.env, the
 # flake-overrides plugin, substituted siblings), and --verify refuses a change. Needs git, direnv,

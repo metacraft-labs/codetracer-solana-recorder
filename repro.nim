@@ -3,7 +3,10 @@
 ## Mirrors the dev shell declared in ``flake.nix`` (Linux/macOS) and
 ## the Windows DIY env declared in ``env.ps1``. ``repro build`` /
 ## ``repro test`` reproduce the same artefacts and the same test set
-## that ``just build`` / ``just test`` produce today.
+## that ``just build`` / ``just test`` produce today. (Not yet
+## tests/verify-nim-env-binding.sh, which needs direnv and the network;
+## and outside Linux not the absent-toolchain arm, which needs
+## cargo-build-sbf.)
 ##
 ## Per ``codetracer-specs/Repo-Requirements.md`` §2.8 the recipe
 ## expresses build and test execution NATIVELY through typed-tool
@@ -130,6 +133,17 @@ package codetracer_solana_recorder:
     "bash"
     "dirname"
     "grep"
+    # The absent-toolchain arm (tests/verify-absent-toolchain-fails-loudly.sh)
+    # also runs these: its libtest parser is Python, and it bounds each test
+    # run with timeout. It needs cargo-build-sbf, which the dev shell provides
+    # only on Linux, so it runs only there.
+    when defined(linux):
+      "python3"
+      "timeout"
+      "env"
+      "uname"
+      "tail"
+      "mktemp"
 
     # Workspace siblings the build reads by path: Cargo.toml's `path`
     # dependencies compile codetracer-trace-format's crates and, through its
@@ -269,4 +283,24 @@ package codetracer_solana_recorder:
         appendRegisteredActionToolIdentityRefs(testsRun.action.id,
           ["solana-sbf-sdk", "mkdir", "rm", "ln", "basename"])
       appendRegisteredActionToolIdentityRefs(cliVerify.id, ["sh", "bash", "dirname", "grep"])
-      discard collect("test", @[testsRun.action, cliVerify])
+      var testActions = @[testsRun.action, cliVerify]
+      when defined(linux):
+        # The absent-toolchain arm, the same script `just test` runs after
+        # `cargo test --locked`. It runs the test executables cargo built, once
+        # with cargo-build-sbf hidden from PATH (each SBF test must fail naming
+        # it) and once with it present (a named test must pass). It needs
+        # cargo-build-sbf, which the dev shell provides only on Linux.
+        let absentToolchainVerify = shell(
+          command = "bash tests/verify-absent-toolchain-fails-loudly.sh",
+          actionId = "codetracer-solana-recorder.verify-absent-toolchain",
+          after = @[testsRun.action],
+          extraInputs = @["tests/verify-absent-toolchain-fails-loudly.sh",
+                          "Cargo.toml", "Cargo.lock", "src", "tests",
+                          "test-programs", "build.rs"],
+          cacheable = false)
+        appendRegisteredActionToolIdentityRefs(absentToolchainVerify.id, cargoEdgeToolRefs)
+        appendRegisteredActionToolIdentityRefs(absentToolchainVerify.id,
+          ["solana-sbf-sdk", "bash", "dirname", "python3", "timeout", "env",
+           "uname", "tail", "mktemp", "basename"])
+        testActions.add absentToolchainVerify
+      discard collect("test", testActions)
