@@ -59,7 +59,7 @@ jobs:
     env:
       ARCH: ${{ inputs.arch || 'x86_64' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Resolve the version
         id: version
@@ -82,21 +82,15 @@ jobs:
           echo "Resolved version: ${version}"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: Mint installation token for cross-repo sibling clones
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Setup dev env
         # Installs Nix and clones the siblings listed in .github/sibling-repos
         # at the revisions this commit's repro.lock pins.
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        # Pinned by full commit, and given no GitHub token and no App key:
+        # every repository this job reads (its siblings and the flake's
+        # inputs) answers an anonymous read, so nothing here needs one.
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
           env-flavor: nix
-          gh-token: ${{ steps.ci_token.outputs.token }}
 
       - name: Build recorder binary
         run: |
@@ -206,7 +200,7 @@ jobs:
 
       - name: Upload .rpm artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: codetracer-solana-recorder-${{ steps.version.outputs.version }}-${{ env.ARCH }}.rpm
           path: out/*.rpm
