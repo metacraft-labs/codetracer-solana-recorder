@@ -158,12 +158,13 @@ jobs:
         # `repro.nim`. Verifies the primary shipping artefact (the
         # recorder binary or extension) materialises through the
         # reprobuild engine identically to `just build`.
-        # reprobuild v0.2.23 refuses `uses:` declarations without an explicit
-        # provisioning mode ("refusing implicit PATH fallback"); this recipe
-        # resolves its tools from the prepared environment's PATH.
+        # Linux, macOS and Windows arm64 take the tools from the prepared
+        # environment's PATH. Windows x64 uses the recipe's default,
+        # `tarball`: repro realizes the declared toolchain, Chocolatey
+        # included, so the runner needs none preinstalled.
         env:
           REPRO_TOOL_PROVISIONING_OVERRIDES: ${{ matrix.tool-provisioning-overrides }}
-        run: dev-exec repro build --tool-provisioning=path
+        run: dev-exec repro build ${{ (matrix.os != 'windows' || matrix.arch == 'arm64') && '--tool-provisioning=path' || '' }}
 
       - name: repro test
         # Materialises the `test` collection.
@@ -172,7 +173,7 @@ jobs:
         # so nothing requires a certificate here.
         env:
           REPRO_TOOL_PROVISIONING_OVERRIDES: ${{ matrix.tool-provisioning-overrides }}
-        run: dev-exec repro test --no-certify --tool-provisioning=path
+        run: dev-exec repro test --no-certify ${{ (matrix.os != 'windows' || matrix.arch == 'arm64') && '--tool-provisioning=path' || '' }}
 
       # Diagnostics on failure. Three things below are load-bearing:
       #
