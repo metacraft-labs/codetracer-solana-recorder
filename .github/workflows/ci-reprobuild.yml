@@ -74,7 +74,8 @@ jobs:
             tool-provisioning-overrides: "solana-sbf-sdk=nix,zstd-dev=nix"
           - os: macos
             arch: arm64
-            runner: eph-macos-arm64
+            # A persistent Mac, not an ephemeral one.
+            runner: [self-hosted, macos, arm64]
             tool-provisioning-overrides: "solana-sbf-sdk=nix,zstd-dev=nix"
           - os: windows
             arch: x64
