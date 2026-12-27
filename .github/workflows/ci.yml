@@ -6,6 +6,8 @@ name: CI
 # and before lint/test, then uploads logs to GitHub (short retention) and
 # mirrors them to the in-house S3 artifact store. Runs on the CIP-3 eph-3-class
 # runner matrix (the reusable workflow's default).
+# The Linux arm64 leg runs in a job of its own on a GitHub-hosted runner and
+# keeps its logs on GitHub only.
 # See:
 #   https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/ci-workflow-standards.md
 
@@ -26,7 +28,7 @@ concurrency:
 jobs:
   ci:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-recorder-ci.yml@d27f52c4b572fa4ed69fc112967168657b8035e8 # agents
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-recorder-ci.yml@70b6727b073950e0daf325ab65886c1723e6829f # agents
     with:
       prepare-recipe: prepare-ci
     # Only the secrets the shared recorder CI reads. `inherit` would also
