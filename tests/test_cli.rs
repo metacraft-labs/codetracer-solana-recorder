@@ -252,9 +252,11 @@ fn record_rejects_elf_magic_only() {
         .output()
         .expect("failed to run");
 
-    // This should either succeed (legacy placeholder mode since no --regs)
-    // or fail during ELF processing. The key is it doesn't crash.
-    let _status = output.status;
+    assert!(
+        !output.status.success(),
+        "record should fail for a file that is only the ELF magic; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// Verify that the record subcommand with --regs but nonexistent regs file fails.
@@ -848,5 +850,427 @@ fn test_help_mentions_ct_print() {
     assert!(
         help.contains("ct print"),
         "--help must mention `ct print` as the conversion tool; got:\n{help}"
+    );
+}
+
+// ===========================================================================
+// Status, documented options, and DISABLED input checks
+// ===========================================================================
+
+/// SBF instruction: 8 bytes, little-endian (`opc`, regs, `off`, `imm`).
+fn sbf_insn(opc: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+    let mut insn = [0u8; 8];
+    insn[0] = opc;
+    insn[1] = (dst & 0x0f) | ((src & 0x0f) << 4);
+    insn[2..4].copy_from_slice(&off.to_le_bytes());
+    insn[4..8].copy_from_slice(&imm.to_le_bytes());
+    insn
+}
+
+/// Write a loadable SBPF v0 shared object whose `.text` is `text`.
+///
+/// The CLI `record` path loads the file through `solana-sbpf`, so a
+/// header-only ELF is not enough: the object needs `ET_DYN`, `EM_BPF`,
+/// and a single `.text` section the lenient loader accepts.
+fn write_sbpf_program(path: &Path, text: &[u8]) {
+    let text_off: u64 = 64;
+    let shstrtab = b"\0.text\0.shstrtab\0";
+    let shstrtab_off = text_off + text.len() as u64;
+    let shoff = (shstrtab_off + shstrtab.len() as u64 + 7) & !7;
+
+    let mut elf = vec![0u8; shoff as usize + 3 * 64];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EV_CURRENT
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    elf[18..20].copy_from_slice(&247u16.to_le_bytes()); // EM_BPF
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&text_off.to_le_bytes()); // e_entry
+    elf[40..48].copy_from_slice(&shoff.to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+    elf[60..62].copy_from_slice(&3u16.to_le_bytes());
+    elf[62..64].copy_from_slice(&2u16.to_le_bytes());
+    elf[text_off as usize..text_off as usize + text.len()].copy_from_slice(text);
+    elf[shstrtab_off as usize..shstrtab_off as usize + shstrtab.len()].copy_from_slice(shstrtab);
+
+    fn write_shdr(
+        elf: &mut [u8],
+        at: usize,
+        name: u32,
+        typ: u32,
+        flags: u64,
+        addr: u64,
+        off: u64,
+        size: u64,
+        align: u64,
+    ) {
+        elf[at..at + 4].copy_from_slice(&name.to_le_bytes());
+        elf[at + 4..at + 8].copy_from_slice(&typ.to_le_bytes());
+        elf[at + 8..at + 16].copy_from_slice(&flags.to_le_bytes());
+        elf[at + 16..at + 24].copy_from_slice(&addr.to_le_bytes());
+        elf[at + 24..at + 32].copy_from_slice(&off.to_le_bytes());
+        elf[at + 32..at + 40].copy_from_slice(&size.to_le_bytes());
+        elf[at + 48..at + 56].copy_from_slice(&align.to_le_bytes());
+    }
+
+    let sh_text = shoff as usize + 64;
+    write_shdr(
+        &mut elf,
+        sh_text,
+        1,
+        1,
+        6,
+        text_off,
+        text_off,
+        text.len() as u64,
+        8,
+    );
+    let sh_str = shoff as usize + 128;
+    write_shdr(
+        &mut elf,
+        sh_str,
+        7,
+        3,
+        0,
+        0,
+        shstrtab_off,
+        shstrtab.len() as u64,
+        1,
+    );
+    std::fs::write(path, elf).expect("write SBF ELF fixture");
+}
+
+fn write_ok_program(path: &Path) {
+    // mov64 r0, 0; exit
+    let mut text = Vec::new();
+    text.extend_from_slice(&sbf_insn(0xb7, 0, 0, 0, 0));
+    text.extend_from_slice(&sbf_insn(0x95, 0, 0, 0, 0));
+    write_sbpf_program(path, &text);
+}
+
+fn write_faulting_program(path: &Path) {
+    // mov64 r1, 0; ldxdw r0, [r1+0]; exit  — load from address 0 faults.
+    let mut text = Vec::new();
+    text.extend_from_slice(&sbf_insn(0xb7, 1, 0, 0, 0));
+    text.extend_from_slice(&sbf_insn(0x79, 0, 1, 0, 0));
+    text.extend_from_slice(&sbf_insn(0x95, 0, 0, 0, 0));
+    write_sbpf_program(path, &text);
+}
+
+fn write_infinite_loop_program(path: &Path) {
+    // ja -1 — spins until the instruction meter is exhausted.
+    write_sbpf_program(path, &sbf_insn(0x05, 0, 0, -1, 0));
+}
+
+fn out_dir_has_ct(out_dir: &Path) -> bool {
+    std::fs::read_dir(out_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .any(|e| e.path().extension().is_some_and(|ext| ext == "ct"))
+}
+
+/// A VM fault still writes the partial trace, and the process status is
+/// not 0: the recording is useful, the run did not succeed.
+#[test]
+fn record_failed_vm_run_writes_trace_and_exits_nonzero() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let elf = tmp.path().join("fault.so");
+    write_faulting_program(&elf);
+    let out_dir = tmp.path().join("traces");
+
+    let output = cargo_bin()
+        .args(["record", "-o"])
+        .arg(&out_dir)
+        .arg(&elf)
+        .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        !output.status.success(),
+        "record of a program that faults in the VM must not exit 0; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        out_dir_has_ct(&out_dir),
+        "the partial recording of a failed run must still be written; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Hitting the instruction limit is a failed run: keep the trace, status
+/// is not 0.
+#[test]
+fn record_instruction_limit_writes_trace_and_exits_nonzero() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let elf = tmp.path().join("loop.so");
+    write_infinite_loop_program(&elf);
+    let out_dir = tmp.path().join("traces");
+
+    let output = cargo_bin()
+        .args(["record", "-o"])
+        .arg(&out_dir)
+        .arg(&elf)
+        .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        !output.status.success(),
+        "record of a program that reaches the instruction limit must not exit 0; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        out_dir_has_ct(&out_dir),
+        "the partial recording of an instruction-limit run must still be written; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// README: `record --regs trace.regs --elf program.so`. The positional
+/// ELF is not required when `--elf` names the program.
+#[test]
+fn record_readme_regs_and_elf_flags_succeed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let elf = tmp.path().join("program.so");
+    write_minimal_sbf_elf(&elf);
+    let regs = tmp.path().join("trace.regs");
+    std::fs::write(&regs, build_synthetic_regs()).unwrap();
+    let out_dir = tmp.path().join("traces");
+
+    let output = cargo_bin()
+        .args(["record", "--regs"])
+        .arg(&regs)
+        .args(["--elf"])
+        .arg(&elf)
+        .args(["--out-dir"])
+        .arg(&out_dir)
+        .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        output.status.success(),
+        "README command `record --regs … --elf …` must succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        out_dir_has_ct(&out_dir),
+        "README record command must write a .ct bundle"
+    );
+}
+
+/// `--elf` without `--regs` must still be honoured: a missing file is
+/// noticed, and a present file is accepted as the program when the
+/// positional ELF is omitted.
+#[test]
+fn record_elf_flag_without_regs_is_honoured() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let program = tmp.path().join("program.so");
+    write_ok_program(&program);
+    let out_dir = tmp.path().join("traces");
+
+    let missing = cargo_bin()
+        .args(["record"])
+        .arg(&program)
+        .args(["--elf", "/nonexistent/unstripped.so", "--out-dir"])
+        .arg(&out_dir)
+        .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run");
+    assert!(
+        !missing.status.success(),
+        "`--elf` naming a missing file must fail even without `--regs`; stderr: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    let out_dir_elf_only = tmp.path().join("traces-elf-only");
+    let elf_only = cargo_bin()
+        .args(["record", "--elf"])
+        .arg(&program)
+        .args(["--out-dir"])
+        .arg(&out_dir_elf_only)
+        .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run");
+    assert!(
+        elf_only.status.success(),
+        "`record --elf program.so` must execute that ELF; stderr: {}",
+        String::from_utf8_lossy(&elf_only.stderr)
+    );
+    assert!(
+        out_dir_has_ct(&out_dir_elf_only),
+        "`record --elf` must write a .ct bundle"
+    );
+}
+
+/// DISABLED still validates `replay --signature` locally. An ill-formed
+/// signature is refused without contacting RPC.
+#[test]
+fn disabled_replay_rejects_invalid_signature_without_network() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let output = cargo_bin()
+        .args([
+            "replay",
+            "--signature",
+            "deadbeef",
+            "--rpc-url",
+            "http://127.0.0.1:1",
+            "--out-dir",
+        ])
+        .arg(tmp.path().join("out"))
+        .env("CODETRACER_SOLANA_RECORDER_DISABLED", "1")
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        !output.status.success(),
+        "DISABLED replay with an invalid signature must not exit 0; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A well-formed signature with DISABLED must skip without fetching:
+/// an unreachable RPC URL is never contacted.
+#[test]
+fn disabled_replay_skips_without_contacting_rpc() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // 64 zero bytes in base-58: a syntactically valid signature (leading
+    // zero bytes encode as `1`).
+    let signature = "1".repeat(64);
+    let output = cargo_bin()
+        .args([
+            "replay",
+            "--signature",
+            &signature,
+            "--rpc-url",
+            "http://127.0.0.1:1",
+            "--out-dir",
+        ])
+        .arg(tmp.path().join("out"))
+        .env("CODETRACER_SOLANA_RECORDER_DISABLED", "1")
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        output.status.success(),
+        "DISABLED replay with a valid signature must skip without RPC; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// DISABLED still notices a missing `--bundle` file.
+#[test]
+fn disabled_replay_bundle_rejects_missing_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let output = cargo_bin()
+        .args([
+            "replay-bundle",
+            "--bundle",
+            "/nonexistent/bundle.json",
+            "--out-dir",
+        ])
+        .arg(tmp.path().join("out"))
+        .env("CODETRACER_SOLANA_RECORDER_DISABLED", "1")
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        !output.status.success(),
+        "DISABLED replay-bundle with a missing file must not exit 0; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// DISABLED still notices a missing `--regs` file.
+#[test]
+fn disabled_record_rejects_missing_regs_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let elf = tmp.path().join("program.so");
+    write_minimal_sbf_elf(&elf);
+    let output = cargo_bin()
+        .args(["record", "--regs", "/nonexistent/trace.regs", "--out-dir"])
+        .arg(tmp.path().join("out"))
+        .arg(&elf)
+        .env("CODETRACER_SOLANA_RECORDER_DISABLED", "1")
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        !output.status.success(),
+        "DISABLED record with a missing --regs file must not exit 0; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// DISABLED applies to `replay-stream`: recording is skipped, and
+/// malformed input is still refused.
+#[test]
+fn disabled_replay_stream_skips_recording_and_checks_input() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp.path().join("stream-out");
+
+    let skipped = cargo_bin()
+        .args(["replay-stream", "--out-dir"])
+        .arg(&out_dir)
+        .env("CODETRACER_SOLANA_RECORDER_DISABLED", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"{\"op\":\"init\",\"sysvars\":[],\"features\":[]}\n")?;
+            child.wait_with_output()
+        })
+        .expect("failed to run replay-stream");
+
+    assert!(
+        skipped.status.success(),
+        "DISABLED replay-stream with valid input must exit 0; stderr: {}",
+        String::from_utf8_lossy(&skipped.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&skipped.stderr);
+    assert!(
+        stderr.contains("CODETRACER_SOLANA_RECORDER_DISABLED"),
+        "DISABLED replay-stream must report that recording was skipped; stderr: {stderr}"
+    );
+    assert!(
+        !out_dir.join("traces").exists() && !out_dir.join("verdicts.jsonl").exists(),
+        "DISABLED replay-stream must not write replay artefacts"
+    );
+
+    let bad = cargo_bin()
+        .args(["replay-stream", "--out-dir"])
+        .arg(tmp.path().join("stream-bad"))
+        .env("CODETRACER_SOLANA_RECORDER_DISABLED", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"this is not a stream operation\n")?;
+            child.wait_with_output()
+        })
+        .expect("failed to run replay-stream");
+
+    assert!(
+        !bad.status.success(),
+        "DISABLED replay-stream must still reject malformed input; stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
     );
 }
