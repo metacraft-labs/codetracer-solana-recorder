@@ -220,7 +220,11 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/verify-absent-toolchain.XXXXXX")" \
 # The physical path: the shadow PATH entries are made under it, and they must
 # be absolute and free of symlinked components a test might resolve
 # differently.
-WORK_DIR="$(cd "${WORK_DIR}" && pwd -P)" || fail "cannot enter the scratch directory"
+# Resolved into a second variable first: a failed cd must leave WORK_DIR naming
+# the directory mktemp made, so that cleanup still removes it.
+WORK_DIR_PHYSICAL="$(cd "${WORK_DIR}" && pwd -P)" \
+  || fail "cannot enter the scratch directory ${WORK_DIR}"
+WORK_DIR="${WORK_DIR_PHYSICAL}"
 # A ':' would split a shadow entry in two when the shadow PATH is joined.
 [[ "${WORK_DIR}" != *:* ]] \
   || fail "the scratch directory ${WORK_DIR} contains ':', so it cannot be a PATH entry; set TMPDIR to a directory without one"

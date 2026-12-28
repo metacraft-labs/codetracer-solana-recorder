@@ -25,7 +25,7 @@ build-decoder:
 
 test: build-decoder
   cargo test --locked
-  bash tests/verify-absent-toolchain-fails-loudly.sh
+  if [ "{{os()}}" = linux ]; then bash tests/verify-absent-toolchain-fails-loudly.sh; else echo "verify-absent-toolchain-fails-loudly: NOT RUN on {{os()}}: the dev shell has cargo-build-sbf only on Linux"; fi
   bash tests/verify-cli-convention-no-silent-skip.sh
   bash tests/verify-nim-env-binding.sh
 
