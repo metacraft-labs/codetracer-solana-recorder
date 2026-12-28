@@ -336,3 +336,32 @@ pub fn replay_stream(
     }
     Ok(summary)
 }
+
+/// Parse every `replay-stream` operation without executing or writing
+/// traces. Used when recording is disabled so malformed input is still
+/// refused.
+pub fn validate_replay_stream(input: impl BufRead) -> Result<()> {
+    let mut seen_init = false;
+    for (n, line) in input.lines().enumerate() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let op: StreamOp = serde_json::from_str(&line)
+            .with_context(|| format!("input line {}: not a replay-stream operation", n + 1))?;
+        match op {
+            StreamOp::Init { .. } => {
+                if seen_init {
+                    bail!("input line {}: `init` given twice", n + 1);
+                }
+                seen_init = true;
+            }
+            _ => {
+                if !seen_init {
+                    bail!("input line {}: the first operation must be `init`", n + 1);
+                }
+            }
+        }
+    }
+    Ok(())
+}

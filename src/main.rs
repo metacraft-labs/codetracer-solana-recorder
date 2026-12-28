@@ -41,7 +41,7 @@
 //!   recording entirely. The recorder still validates its inputs (where
 //!   applicable) and propagates a clean exit code.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use eyre::{Context, Result};
@@ -137,9 +137,9 @@ enum Commands {
 #[derive(Debug, clap::Args)]
 struct RecordArgs {
     /// Path to the compiled Solana program ELF file (.so).
-    /// Used as legacy positional argument; also used as the ELF for DWARF
-    /// if --elf is not provided.
-    elf_file: PathBuf,
+    /// Optional when `--elf` names the program. Used as the ELF for
+    /// DWARF if `--elf` is not provided.
+    elf_file: Option<PathBuf>,
 
     /// Path to the pre-generated register trace file (.regs binary).
     /// When provided together with --elf, uses the full recording pipeline.
@@ -243,6 +243,67 @@ fn recording_disabled() -> bool {
     }
 }
 
+/// Resolve an existing path, naming it in the error when it is missing.
+fn require_existing(path: &Path, what: &str) -> Result<PathBuf> {
+    path.canonicalize()
+        .with_context(|| format!("{what} not found: {}", path.display()))
+}
+
+/// Read `path` and refuse anything that does not start with the ELF magic.
+fn read_elf_file(path: &Path) -> Result<Vec<u8>> {
+    let data = std::fs::read(path)
+        .with_context(|| format!("failed to read ELF file: {}", path.display()))?;
+    if data.len() < 4 || &data[..4] != b"\x7fELF" {
+        eyre::bail!(
+            "invalid ELF file: {} — file does not start with the ELF magic number (\\x7fELF)",
+            path.display()
+        );
+    }
+    Ok(data)
+}
+
+/// A Solana transaction signature is 64 bytes of base-58. Checking that
+/// locally means DISABLED (and a bad argument) never needs an RPC call
+/// just to reject the input.
+fn validate_signature(signature: &str) -> Result<()> {
+    let bytes = bs58::decode(signature)
+        .into_vec()
+        .map_err(|e| eyre::eyre!("invalid transaction signature {signature:?}: {e}"))?;
+    if bytes.len() != 64 {
+        eyre::bail!(
+            "invalid transaction signature {signature:?}: decoded length is {} bytes, expected 64",
+            bytes.len()
+        );
+    }
+    Ok(())
+}
+
+/// Program ELF and DWARF ELF for `record`.
+///
+/// `--elf` without a positional names the program (the README form
+/// `record --regs … --elf …`). With both, the positional is the program
+/// and `--elf` is the unstripped DWARF file. Either way a missing
+/// `--elf` path is an error, including when `--regs` is absent.
+fn resolve_record_elfs(args: &RecordArgs) -> Result<(PathBuf, PathBuf)> {
+    match (&args.elf_file, &args.elf_override) {
+        (Some(program), Some(dwarf)) => Ok((
+            require_existing(program, "ELF file")?,
+            require_existing(dwarf, "ELF override")?,
+        )),
+        (Some(program), None) => {
+            let program = require_existing(program, "ELF file")?;
+            Ok((program.clone(), program))
+        }
+        (None, Some(dwarf)) => {
+            let dwarf = require_existing(dwarf, "ELF file")?;
+            Ok((dwarf.clone(), dwarf))
+        }
+        (None, None) => {
+            eyre::bail!("record requires an ELF file: pass ELF_FILE or --elf")
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -267,25 +328,18 @@ fn main() -> Result<()> {
 
 /// Execute the `record` subcommand.
 fn record(args: RecordArgs) -> Result<()> {
-    // 1. Validate the positional ELF file exists.
-    let elf_path = args
-        .elf_file
-        .canonicalize()
-        .with_context(|| format!("ELF file not found: {}", args.elf_file.display()))?;
-
-    // 2. Validate the file has a valid ELF magic number.
-    {
-        let header = std::fs::read(&elf_path)
-            .with_context(|| format!("failed to read ELF file: {}", elf_path.display()))?;
-        if header.len() < 4 || &header[..4] != b"\x7fELF" {
-            eyre::bail!(
-                "invalid ELF file: {} — file does not start with the ELF magic number (\\x7fELF)",
-                elf_path.display()
-            );
-        }
+    let (elf_path, elf_for_dwarf) = resolve_record_elfs(&args)?;
+    let elf_data = read_elf_file(&elf_path)?;
+    if elf_for_dwarf != elf_path {
+        let _ = read_elf_file(&elf_for_dwarf)?;
     }
 
     eprintln!("ELF file: {}", elf_path.display());
+
+    let regs_path = match &args.regs_file {
+        Some(regs_path) => Some(require_existing(regs_path, "regs file")?),
+        None => None,
+    };
 
     if recording_disabled() {
         // Pass-through: the Solana recorder runs the SBF VM itself — so
@@ -297,28 +351,23 @@ fn record(args: RecordArgs) -> Result<()> {
     let out_dir = resolve_out_dir(args.out_dir);
 
     // 2. If --regs is provided, use the full pipeline.
-    if let Some(regs_path) = &args.regs_file {
-        let regs_path = regs_path
-            .canonicalize()
-            .with_context(|| format!("regs file not found: {}", regs_path.display()))?;
-
-        let elf_for_dwarf = match &args.elf_override {
-            Some(p) => p
-                .canonicalize()
-                .with_context(|| format!("ELF override not found: {}", p.display()))?,
-            None => elf_path.clone(),
-        };
-
+    if let Some(regs_path) = regs_path {
         eprintln!("Register trace: {}", regs_path.display());
         eprintln!("ELF for DWARF: {}", elf_for_dwarf.display());
 
         let regs_data = std::fs::read(&regs_path)
             .with_context(|| format!("failed to read regs file: {}", regs_path.display()))?;
-        let elf_data = std::fs::read(&elf_for_dwarf)
-            .with_context(|| format!("failed to read ELF file: {}", elf_for_dwarf.display()))?;
+        let dwarf_data = if elf_for_dwarf == elf_path {
+            elf_data
+        } else {
+            read_elf_file(&elf_for_dwarf)?
+        };
 
         codetracer_solana_recorder::recorder::record_from_traces(
-            &regs_data, &elf_data, &elf_path, &out_dir,
+            &regs_data,
+            &dwarf_data,
+            &elf_path,
+            &out_dir,
         )?;
 
         eprintln!("Trace written to {}", out_dir.display());
@@ -328,9 +377,6 @@ fn record(args: RecordArgs) -> Result<()> {
     // 3. Execute the ELF through the SBF VM with register tracing.
     //    This is the primary recording mode for standalone programs.
     eprintln!("Executing ELF with register tracing...");
-
-    let elf_data = std::fs::read(&elf_path)
-        .with_context(|| format!("failed to read ELF file: {}", elf_path.display()))?;
 
     let exec = codetracer_solana_recorder::executor::execute_with_memory_trace(
         &elf_data, 1_000_000, // 1M compute units
@@ -342,10 +388,13 @@ fn record(args: RecordArgs) -> Result<()> {
         exec.regs.len() / 96
     );
 
-    // The debug info comes from the program itself, or -- for the stripped
-    // copy `cargo build-sbf` deploys -- from the unstripped build of the
-    // same code next to it.
-    let (debug_data, debug_path) =
+    // The debug info comes from `--elf` when that named a different file,
+    // otherwise from the program itself, or -- for the stripped copy
+    // `cargo build-sbf` deploys -- from the unstripped build of the same
+    // code next to it.
+    let (debug_data, debug_path) = if elf_for_dwarf != elf_path {
+        (read_elf_file(&elf_for_dwarf)?, elf_for_dwarf.clone())
+    } else {
         match codetracer_solana_recorder::source_debug::unstripped_build_of(&elf_path) {
             Some(unstripped)
                 if !codetracer_solana_recorder::source_debug::has_line_table(&elf_data) =>
@@ -362,7 +411,8 @@ fn record(args: RecordArgs) -> Result<()> {
                 (data, unstripped)
             }
             _ => (elf_data.clone(), elf_path.clone()),
-        };
+        }
+    };
 
     // With DWARF describing the executed code, record at the source level:
     // real files and lines, named locals read through their DWARF
@@ -396,6 +446,16 @@ fn record(args: RecordArgs) -> Result<()> {
 
     eprintln!("Trace written to {}", out_dir.display());
 
+    // Keep the recording of a failed run — it is what the user debugs —
+    // but do not report success. On-chain replay treats a failed
+    // transaction as a successful recording when the replay matches the
+    // chain, because the failure is the fact being reproduced. Standalone
+    // `record` has no such oracle: a VM fault or instruction-limit stop
+    // is a failed run.
+    if let Some(err) = &exec.vm_error {
+        eyre::bail!("SBF VM execution failed: {err}");
+    }
+
     Ok(())
 }
 
@@ -405,6 +465,7 @@ fn record(args: RecordArgs) -> Result<()> {
 
 /// Execute the `replay` subcommand.
 fn replay(args: ReplayArgs) -> Result<()> {
+    validate_signature(&args.signature)?;
     if recording_disabled() {
         eprintln!("{ENV_DISABLED} is set; skipping replay recording (no output written).");
         return Ok(());
@@ -445,6 +506,9 @@ fn replay(args: ReplayArgs) -> Result<()> {
 /// `unchecked`, so a caller that ignores the verdict file still cannot take a
 /// wrong or unverified trace for a good one.
 fn replay_bundle(args: ReplayBundleArgs) -> Result<()> {
+    // Local file check only: DISABLED must not hide a missing bundle, and
+    // checking it must not touch the network.
+    let _ = codetracer_solana_recorder::onchain::bundle::read_bundle(&args.bundle)?;
     if recording_disabled() {
         eprintln!("{ENV_DISABLED} is set; skipping bundle replay (no output written).");
         return Ok(());
@@ -477,6 +541,12 @@ fn replay_bundle(args: ReplayBundleArgs) -> Result<()> {
 
 /// Execute the `replay-stream` subcommand.
 fn replay_stream(args: ReplayStreamArgs) -> Result<()> {
+    if recording_disabled() {
+        let stdin = std::io::stdin();
+        codetracer_solana_recorder::onchain::validate_replay_stream(stdin.lock())?;
+        eprintln!("{ENV_DISABLED} is set; skipping stream replay (no output written).");
+        return Ok(());
+    }
     let out_dir = resolve_out_dir(args.out_dir);
     let opts = codetracer_solana_recorder::onchain::ctfs::TraceOptions {
         registers: !args.no_registers,
