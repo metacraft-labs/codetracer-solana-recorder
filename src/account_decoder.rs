@@ -23,6 +23,8 @@ use codetracer_trace_writer_nim::trace_writer::TraceWriter;
 use eyre::{Result, bail, ensure};
 use serde::Deserialize;
 
+use crate::unsigned::unsigned_value;
+
 // ---------------------------------------------------------------------------
 // Anchor IDL types (parsed from JSON)
 // ---------------------------------------------------------------------------
@@ -427,22 +429,10 @@ fn decoded_value_to_record(
     type_ids: &TypeIds,
 ) -> ValueRecord {
     match value {
-        DecodedValue::U8(v) => ValueRecord::Int {
-            i: *v as i64,
-            type_id: type_ids.u8_type_id,
-        },
-        DecodedValue::U16(v) => ValueRecord::Int {
-            i: *v as i64,
-            type_id: type_ids.u16_type_id,
-        },
-        DecodedValue::U32(v) => ValueRecord::Int {
-            i: *v as i64,
-            type_id: type_ids.u32_type_id,
-        },
-        DecodedValue::U64(v) => ValueRecord::Int {
-            i: *v as i64,
-            type_id: type_ids.u64_type_id,
-        },
+        DecodedValue::U8(v) => unsigned_value(*v as u64, type_ids.u8_type_id),
+        DecodedValue::U16(v) => unsigned_value(*v as u64, type_ids.u16_type_id),
+        DecodedValue::U32(v) => unsigned_value(*v as u64, type_ids.u32_type_id),
+        DecodedValue::U64(v) => unsigned_value(*v, type_ids.u64_type_id),
         DecodedValue::I64(v) => ValueRecord::Int {
             i: *v,
             type_id: type_ids.i64_type_id,

@@ -12,12 +12,13 @@
 use std::io::Write;
 use std::path::Path;
 
-use codetracer_trace_types::{EventLogKind, Line, NONE_VALUE, TypeKind, ValueRecord};
+use codetracer_trace_types::{EventLogKind, Line, NONE_VALUE, TypeKind};
 use codetracer_trace_writer_nim::trace_writer::TraceWriter;
 use codetracer_trace_writer_nim::{TraceEventsFileFormat, create_trace_writer};
 use eyre::{Result, eyre};
 
 use crate::register_trace::{ROW_SIZE, RegisterSnapshot};
+use crate::unsigned::unsigned_value;
 
 // The recorder is CTFS-only per `Recorder-CLI-Conventions.md` §4 (see
 // `codetracer-specs`).  We pin every `create_trace_writer` call site to
@@ -318,10 +319,7 @@ impl SbpfTracer for CodeTracerTracer {
         if let Some(u64_type_id) = self.u64_type_id {
             for r in 0..=10 {
                 let name = format!("r{r}");
-                let value = ValueRecord::Int {
-                    i: registers[r] as i64,
-                    type_id: u64_type_id,
-                };
+                let value = unsigned_value(registers[r], u64_type_id);
                 TraceWriter::register_variable_with_full_value(&mut *self.writer, &name, value);
             }
         }

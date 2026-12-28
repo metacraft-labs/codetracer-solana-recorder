@@ -33,6 +33,7 @@ use crate::recorder::read_line_lengths_for_path;
 use crate::register_trace::parse_regs_file;
 use crate::sbf_memory::{InstructionEffect, ShadowMemory, decode};
 use crate::source_debug::{Function, MachineState, Scope, SourceDebugInfo, TypeDesc, TypeRef};
+use crate::unsigned::unsigned_value;
 
 /// Nesting limit when decoding aggregate values (and pointer chains).
 const MAX_VALUE_DEPTH: u32 = 6;
@@ -651,10 +652,7 @@ fn decode_base(encoding: gimli::DwAte, size: u64, bytes: &[u8], type_id: TypeId)
         {
             match char::from_u32(le_u64(bytes) as u32) {
                 Some(c) => ValueRecord::Char { c, type_id },
-                None => ValueRecord::Int {
-                    i: le_u64(bytes) as i64,
-                    type_id,
-                },
+                None => unsigned_value(le_u64(bytes), type_id),
             }
         }
         gimli::DW_ATE_signed if size <= 8 => {
@@ -664,17 +662,7 @@ fn decode_base(encoding: gimli::DwAte, size: u64, bytes: &[u8], type_id: TypeId)
                 type_id,
             }
         }
-        _ if size <= 8 => {
-            let v = le_u64(bytes);
-            match i64::try_from(v) {
-                Ok(i) => ValueRecord::Int { i, type_id },
-                Err(_) => ValueRecord::BigInt {
-                    b: v.to_be_bytes().to_vec(),
-                    negative: false,
-                    type_id,
-                },
-            }
-        }
+        _ if size <= 8 => unsigned_value(le_u64(bytes), type_id),
         // 128-bit integers.
         gimli::DW_ATE_signed => {
             let v = i128::from_le_bytes(pad16(bytes));
