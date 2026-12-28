@@ -1274,3 +1274,279 @@ fn disabled_replay_stream_skips_recording_and_checks_input() {
         String::from_utf8_lossy(&bad.stderr)
     );
 }
+
+/// Time limit for a protocol step or a replay that should finish promptly.
+/// A hang is a failure: the test panics instead of blocking forever.
+const CLI_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn spawn_stdout_lines(
+    stdout: std::process::ChildStdout,
+) -> std::sync::mpsc::Receiver<std::io::Result<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn read_line_timeout(
+    rx: &std::sync::mpsc::Receiver<std::io::Result<String>>,
+    what: &str,
+) -> String {
+    match rx.recv_timeout(CLI_STEP_TIMEOUT) {
+        Ok(Ok(line)) if !line.trim().is_empty() => line,
+        Ok(Ok(_)) => panic!("{what}: stdout closed before an answer arrived"),
+        Ok(Err(e)) => panic!("{what}: failed to read answer: {e}"),
+        Err(_) => panic!("{what}: timed out waiting for an answer (hang)"),
+    }
+}
+
+fn wait_child_timeout(child: &mut std::process::Child, what: &str) -> std::process::ExitStatus {
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status,
+            Ok(None) if start.elapsed() > CLI_STEP_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{what}: timed out waiting for the process to exit (hang)");
+            }
+            Ok(None) => {
+                // Yield until the child exits or the time limit is reached.
+                // This is a poll, not a sleep used as synchronisation.
+                std::thread::yield_now();
+            }
+            Err(e) => panic!("{what}: wait failed: {e}"),
+        }
+    }
+}
+
+fn json_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    // Compact serde_json output: `"key":value`. Enough to check protocol shape
+    // without pulling serde_json into this integration test.
+    let needle = format!("\"{key}\":");
+    let rest = line.split(&needle).nth(1)?;
+    Some(rest.trim_start())
+}
+
+/// DISABLED `replay-stream` must answer each operation before stdin is
+/// closed. The protocol is one answer per operation: a caller that writes
+/// `init` and waits would otherwise hang.
+#[test]
+fn disabled_replay_stream_answers_each_operation_before_stdin_closes() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp.path().join("stream-interactive");
+
+    let mut child = cargo_bin()
+        .args(["replay-stream", "--out-dir"])
+        .arg(&out_dir)
+        .env("CODETRACER_SOLANA_RECORDER_DISABLED", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn DISABLED replay-stream");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let answers = spawn_stdout_lines(child.stdout.take().expect("stdout"));
+
+    stdin
+        .write_all(b"{\"op\":\"init\",\"sysvars\":[],\"features\":[]}\n")
+        .expect("write init");
+    stdin.flush().expect("flush init");
+
+    let init_answer = read_line_timeout(&answers, "DISABLED replay-stream init");
+    assert!(
+        json_field(&init_answer, "op").is_some_and(|v| v.starts_with("\"init\"")),
+        "DISABLED init answer must have the same shape as normal mode (op=init); got {init_answer}"
+    );
+    assert!(
+        json_field(&init_answer, "ok").is_some_and(|v| v.starts_with("true")),
+        "DISABLED init answer must report ok; got {init_answer}"
+    );
+
+    stdin.write_all(b"{\"op\":\"held\"}\n").expect("write held");
+    stdin.flush().expect("flush held");
+
+    let held_answer = read_line_timeout(&answers, "DISABLED replay-stream held");
+    assert!(
+        json_field(&held_answer, "op").is_some_and(|v| v.starts_with("\"held\"")),
+        "DISABLED held answer must have the same shape as normal mode (op=held); got {held_answer}"
+    );
+    assert!(
+        json_field(&held_answer, "held").is_some(),
+        "DISABLED held answer must include the held count; got {held_answer}"
+    );
+
+    drop(stdin);
+    let status = wait_child_timeout(&mut child, "DISABLED replay-stream exit");
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        use std::io::Read;
+        let _ = err.read_to_string(&mut stderr);
+    }
+    assert!(
+        status.success(),
+        "DISABLED replay-stream must exit 0 after answering; stderr: {stderr}"
+    );
+    assert!(
+        !out_dir.join("traces").exists() && !out_dir.join("verdicts.jsonl").exists(),
+        "DISABLED replay-stream must not write replay artefacts"
+    );
+}
+
+fn empty_replay_bundle_json() -> &'static str {
+    "{\"format\":\"codetracer-solana/replay-bundle@1\",\"cluster\":\"test\",\"sysvars\":[],\"features\":[],\"accounts\":[],\"transactions\":[]}\n"
+}
+
+fn assert_bundle_replay_wrote_outputs(out_dir: &Path, stderr: &str) {
+    assert!(
+        out_dir.join("verdicts.jsonl").is_file(),
+        "replay-bundle must write verdicts.jsonl; stderr: {stderr}"
+    );
+    assert!(
+        out_dir.join("held-state.json").is_file(),
+        "replay-bundle must write held-state.json; stderr: {stderr}"
+    );
+}
+
+/// `replay-bundle --bundle /dev/stdin` must read the pipe once. A second
+/// open sees EOF and the replay never runs.
+#[test]
+fn replay_bundle_reads_stdin_once() {
+    #[cfg(not(unix))]
+    {
+        eprintln!(
+            "skip replay_bundle_reads_stdin_once: /dev/stdin is a Unix path; \
+             Windows has no equivalent the CLI can open twice by name"
+        );
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_dir = tmp.path().join("from-stdin");
+        let mut child = cargo_bin()
+            .args(["replay-bundle", "--bundle", "/dev/stdin", "--out-dir"])
+            .arg(&out_dir)
+            .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn replay-bundle");
+
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(empty_replay_bundle_json().as_bytes())
+            .expect("write bundle to stdin");
+
+        let status = wait_child_timeout(&mut child, "replay-bundle /dev/stdin");
+        let mut stderr = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            use std::io::Read;
+            let _ = err.read_to_string(&mut stderr);
+        }
+        assert!(
+            status.success(),
+            "replay-bundle --bundle /dev/stdin must succeed when the bundle is piped in; stderr: {stderr}"
+        );
+        assert_bundle_replay_wrote_outputs(&out_dir, &stderr);
+    }
+}
+
+/// A named pipe can be opened only while a writer is present. Opening the
+/// bundle twice hangs on the second open.
+#[test]
+fn replay_bundle_reads_named_pipe_once() {
+    #[cfg(not(unix))]
+    {
+        eprintln!(
+            "skip replay_bundle_reads_named_pipe_once: POSIX FIFOs (mkfifo) \
+             are not available on this platform"
+        );
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fifo = tmp.path().join("bundle.fifo");
+        let mkfifo = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(mkfifo.success(), "mkfifo must create the named pipe");
+
+        let out_dir = tmp.path().join("from-fifo");
+        let mut child = cargo_bin()
+            .args(["replay-bundle", "--bundle"])
+            .arg(&fifo)
+            .args(["--out-dir"])
+            .arg(&out_dir)
+            .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn replay-bundle");
+
+        let fifo_writer = fifo.clone();
+        let payload = empty_replay_bundle_json().as_bytes().to_vec();
+        let writer = std::thread::spawn(move || {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&fifo_writer)
+                .expect("open fifo for write");
+            file.write_all(&payload).expect("write bundle to fifo");
+        });
+
+        let status = wait_child_timeout(&mut child, "replay-bundle named pipe");
+        // If the child hung and was killed, unblock a writer still waiting
+        // for a reader by opening the FIFO ourselves, then join.
+        if writer.is_finished() {
+            writer.join().expect("fifo writer");
+        } else {
+            let _ = std::fs::OpenOptions::new().read(true).open(&fifo);
+            writer.join().expect("fifo writer");
+        }
+        let mut stderr = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            use std::io::Read;
+            let _ = err.read_to_string(&mut stderr);
+        }
+        assert!(
+            status.success(),
+            "replay-bundle must read a named pipe once and finish; stderr: {stderr}"
+        );
+        assert_bundle_replay_wrote_outputs(&out_dir, &stderr);
+    }
+}
