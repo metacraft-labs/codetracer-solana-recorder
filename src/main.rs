@@ -506,9 +506,9 @@ fn replay(args: ReplayArgs) -> Result<()> {
 /// `unchecked`, so a caller that ignores the verdict file still cannot take a
 /// wrong or unverified trace for a good one.
 fn replay_bundle(args: ReplayBundleArgs) -> Result<()> {
-    // Local file check only: DISABLED must not hide a missing bundle, and
-    // checking it must not touch the network.
-    let _ = codetracer_solana_recorder::onchain::bundle::read_bundle(&args.bundle)?;
+    // Read once: `--bundle /dev/stdin` and a named pipe cannot be opened a
+    // second time. DISABLED still validates the bundle from this parse.
+    let bundle = codetracer_solana_recorder::onchain::bundle::read_bundle(&args.bundle)?;
     if recording_disabled() {
         eprintln!("{ENV_DISABLED} is set; skipping bundle replay (no output written).");
         return Ok(());
@@ -517,7 +517,7 @@ fn replay_bundle(args: ReplayBundleArgs) -> Result<()> {
     let opts = codetracer_solana_recorder::onchain::ctfs::TraceOptions {
         registers: !args.no_registers,
     };
-    let s = codetracer_solana_recorder::onchain::replay_bundle_file(&args.bundle, &out_dir, &opts)?;
+    let s = codetracer_solana_recorder::onchain::replay_bundle(&bundle, &out_dir, &opts)?;
     eprintln!(
         "{} executed ({} match, {} divergent, {} unchecked), {} not executed, {} traced; \
          verdicts in {}",
@@ -541,18 +541,24 @@ fn replay_bundle(args: ReplayBundleArgs) -> Result<()> {
 
 /// Execute the `replay-stream` subcommand.
 fn replay_stream(args: ReplayStreamArgs) -> Result<()> {
-    if recording_disabled() {
-        let stdin = std::io::stdin();
-        codetracer_solana_recorder::onchain::validate_replay_stream(stdin.lock())?;
-        eprintln!("{ENV_DISABLED} is set; skipping stream replay (no output written).");
-        return Ok(());
-    }
     let out_dir = resolve_out_dir(args.out_dir);
     let opts = codetracer_solana_recorder::onchain::ctfs::TraceOptions {
         registers: !args.no_registers,
     };
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
+    if recording_disabled() {
+        // The protocol is one answer per operation. Validate and answer as
+        // each line arrives; do not wait for EOF, and do not write traces.
+        codetracer_solana_recorder::onchain::replay_stream_without_recording(
+            stdin.lock(),
+            stdout.lock(),
+            &out_dir,
+            &opts,
+        )?;
+        eprintln!("{ENV_DISABLED} is set; skipping stream replay (no output written).");
+        return Ok(());
+    }
     let s = codetracer_solana_recorder::onchain::replay_stream(
         stdin.lock(),
         stdout.lock(),

@@ -63,6 +63,17 @@ pub fn run_transaction(
     opts: &ctfs::TraceOptions,
     summary: &mut Summary,
 ) -> Result<Value> {
+    run_transaction_with_traces(replay, tx, out_dir, opts, summary, true)
+}
+
+fn run_transaction_with_traces(
+    replay: &mut Replay,
+    tx: &BundleTransaction,
+    out_dir: &Path,
+    opts: &ctfs::TraceOptions,
+    summary: &mut Summary,
+    write_traces: bool,
+) -> Result<Value> {
     let outcome = replay.execute(tx)?;
     let refused = matches!(outcome, TxOutcome::NotExecuted(_));
     let (mut line, matched) = match outcome {
@@ -95,7 +106,9 @@ pub fn run_transaction(
             // recorder would then publish a trace with an invocation's execution missing
             // while the verdict still said `match`.
             let untraced = untraced_sbf_invocations(&exec, |p| replay.is_builtin(p));
-            let trace = if tx.trace && !untraced.is_empty() {
+            let trace = if !write_traces {
+                Value::Null
+            } else if tx.trace && !untraced.is_empty() {
                 json!({ "refused": format!(
                     "{} SBF invocation(s) carry no register trace ({}); a trace written \
                      without them would omit their execution", untraced.len(), untraced.join(", ")) })
@@ -279,12 +292,35 @@ enum StreamOp {
 /// JSON result line per operation, flushed as it is written.
 pub fn replay_stream(
     input: impl BufRead,
-    mut output: impl Write,
+    output: impl Write,
     out_dir: &Path,
     opts: &ctfs::TraceOptions,
 ) -> Result<Summary> {
-    std::fs::create_dir_all(out_dir)
-        .with_context(|| format!("cannot create {}", out_dir.display()))?;
+    replay_stream_with_traces(input, output, out_dir, opts, true)
+}
+
+/// Same protocol as [`replay_stream`]: one answer per operation, flushed as
+/// it is written. Recording is skipped, so no traces are written.
+pub fn replay_stream_without_recording(
+    input: impl BufRead,
+    output: impl Write,
+    out_dir: &Path,
+    opts: &ctfs::TraceOptions,
+) -> Result<Summary> {
+    replay_stream_with_traces(input, output, out_dir, opts, false)
+}
+
+fn replay_stream_with_traces(
+    input: impl BufRead,
+    mut output: impl Write,
+    out_dir: &Path,
+    opts: &ctfs::TraceOptions,
+    write_traces: bool,
+) -> Result<Summary> {
+    if write_traces {
+        std::fs::create_dir_all(out_dir)
+            .with_context(|| format!("cannot create {}", out_dir.display()))?;
+    }
     let mut replay: Option<Replay> = None;
     let mut summary = Summary::default();
     for (n, line) in input.lines().enumerate() {
@@ -320,7 +356,14 @@ pub fn replay_stream(
                         json!({"op": "accounts", "added": accounts.len(), "held": r.held_count()})
                     }
                     StreamOp::Tx(tx) => {
-                        let mut v = run_transaction(r, &tx, out_dir, opts, &mut summary)?;
+                        let mut v = run_transaction_with_traces(
+                            r,
+                            &tx,
+                            out_dir,
+                            opts,
+                            &mut summary,
+                            write_traces,
+                        )?;
                         v["op"] = json!("tx");
                         v
                     }
@@ -335,33 +378,4 @@ pub fn replay_stream(
         output.flush()?;
     }
     Ok(summary)
-}
-
-/// Parse every `replay-stream` operation without executing or writing
-/// traces. Used when recording is disabled so malformed input is still
-/// refused.
-pub fn validate_replay_stream(input: impl BufRead) -> Result<()> {
-    let mut seen_init = false;
-    for (n, line) in input.lines().enumerate() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let op: StreamOp = serde_json::from_str(&line)
-            .with_context(|| format!("input line {}: not a replay-stream operation", n + 1))?;
-        match op {
-            StreamOp::Init { .. } => {
-                if seen_init {
-                    bail!("input line {}: `init` given twice", n + 1);
-                }
-                seen_init = true;
-            }
-            _ => {
-                if !seen_init {
-                    bail!("input line {}: the first operation must be `init`", n + 1);
-                }
-            }
-        }
-    }
-    Ok(())
 }
