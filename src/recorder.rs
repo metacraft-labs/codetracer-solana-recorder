@@ -47,12 +47,12 @@ use std::path::{Path, PathBuf};
 use codetracer_trace_types::{EventLogKind, Line, NONE_VALUE, TypeId, TypeKind, ValueRecord};
 use codetracer_trace_writer_nim::trace_writer::TraceWriter;
 use codetracer_trace_writer_nim::{TraceEventsFileFormat, create_trace_writer};
-use eyre::{Context, Result, eyre};
+use eyre::{Context, Result, bail, eyre};
 
 use crate::cpi::{CpiDetector, CpiEvent};
 use crate::dwarf::DwarfParser;
 use crate::multi_program::ProgramRegistry;
-use crate::onchain::listing::Listing;
+use crate::onchain::listing::{Flow, Listing};
 use crate::register_trace::{RegisterSnapshot, parse_regs_file};
 use crate::unsigned::unsigned_value;
 
@@ -144,18 +144,15 @@ pub fn record_from_traces(
     // listing, the same position space the on-chain recorder uses.
     let mapped_pcs: std::collections::HashSet<u64> =
         source_locations.iter().map(|(pc, _, _, _)| *pc).collect();
-    let listing_path = if snapshots
+    let listing_bundle = if snapshots
         .iter()
         .any(|snap| !mapped_pcs.contains(&snap.pc()))
     {
         std::fs::create_dir_all(out_dir)
             .with_context(|| format!("cannot create output dir: {}", out_dir.display()))?;
         let listing = Listing::from_elf_bytes(elf_data)?;
-        let stem = source_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("program");
-        let listing_path = out_dir.join(format!("{stem}.sbf"));
+        let listing_path = listing_output_path(out_dir, source_path);
+        refuse_listing_overwrite(&listing_path, source_path, elf_data)?;
         std::fs::write(&listing_path, listing.text())
             .with_context(|| format!("cannot write listing {}", listing_path.display()))?;
         let listing_path = std::fs::canonicalize(&listing_path).unwrap_or(listing_path);
@@ -172,10 +169,11 @@ pub fn record_from_traces(
                 ));
             }
         }
-        Some(listing_path)
+        Some((listing, listing_path, listing_str))
     } else {
         None
     };
+    let listing_path = listing_bundle.as_ref().map(|(_, path, _)| path.clone());
 
     // Convert to borrowed form for the shared implementation.
     let source_locs_ref: Vec<(u64, &str, u32, Option<u32>)> = source_locations
@@ -219,7 +217,15 @@ pub fn record_from_traces(
     // and prefer the first DWARF location that lives outside both,
     // i.e. the user's program source.
     let dwarf_locations = &source_locations[..dwarf_mapped];
-    let trace_source_path: PathBuf = if let Some((_, f, _, _)) = dwarf_locations
+    // A fully stripped program has no DWARF locations. Its steps are listing
+    // lines, so the sibling `.rs` file must not become the source model:
+    // listing line 10 looked up in `lib.rs` synthesises whatever that Rust
+    // line happens to contain.
+    let trace_source_path: PathBuf = if dwarf_mapped == 0 {
+        listing_path
+            .clone()
+            .unwrap_or_else(|| source_path.to_path_buf())
+    } else if let Some((_, f, _, _)) = dwarf_locations
         .iter()
         .find(|(_, f, _, _)| !is_third_party_source(f))
     {
@@ -228,10 +234,6 @@ pub fn record_from_traces(
         rs
     } else if let Some((_, f, _, _)) = dwarf_locations.first() {
         PathBuf::from(f)
-    } else if dwarf_mapped == 0 {
-        listing_path
-            .clone()
-            .unwrap_or_else(|| source_path.to_path_buf())
     } else {
         source_path.to_path_buf()
     };
@@ -253,7 +255,74 @@ pub fn record_from_traces(
         source_locations.len(),
     );
 
-    record_from_snapshots_with_columns(&snapshots, &source_locs_ref, &trace_source_path, out_dir)
+    let listing_trace = listing_bundle
+        .as_ref()
+        .map(|(listing, _, listing_str)| (listing, listing_str.as_str()));
+    write_snapshot_trace(
+        &snapshots,
+        &source_locs_ref,
+        &trace_source_path,
+        out_dir,
+        listing_trace,
+    )
+}
+
+/// Listing file name that cannot be the program's own file name: the
+/// program's file name plus `.listing` (`foo.sbf.listing`, `foo.so.listing`).
+fn listing_output_path(out_dir: &Path, source_path: &Path) -> PathBuf {
+    let name = source_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("program");
+    out_dir.join(format!("{name}.listing"))
+}
+
+fn same_input_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b))
+            && ma.dev() == mb.dev()
+            && ma.ino() == mb.ino()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Refuse to write the listing over the program or any other input that
+/// already occupies the listing path (including a hard link to the program).
+fn refuse_listing_overwrite(
+    listing_path: &Path,
+    source_path: &Path,
+    elf_data: &[u8],
+) -> Result<()> {
+    if same_input_file(listing_path, source_path) {
+        bail!(
+            "refusing to overwrite input file {} with the disassembly listing",
+            source_path.display()
+        );
+    }
+    if listing_path.exists()
+        && let Ok(existing) = std::fs::read(listing_path)
+        && existing == elf_data
+    {
+        bail!(
+            "refusing to overwrite input file {} with the disassembly listing",
+            listing_path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Look for a sibling ``.rs`` source file next to the given ELF path.
@@ -653,6 +722,38 @@ pub fn record_from_snapshots_with_columns(
         .map_err(|e| eyre!("{e}"))?;
     writer.close().map_err(|e| eyre!("{e}"))?;
 
+    Ok(())
+}
+
+fn write_snapshot_trace(
+    snapshots: &[RegisterSnapshot],
+    source_locations: &[(u64, &str, u32, Option<u32>)],
+    source_path: &Path,
+    out_dir: &Path,
+    listing: Option<(&Listing, &str)>,
+) -> Result<()> {
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("cannot create output dir: {}", out_dir.display()))?;
+
+    let program_name = source_path.to_string_lossy();
+    let mut writer = create_trace_writer(&program_name, &[], CTFS_FORMAT);
+    let events_path = out_dir.join("trace.bin");
+    TraceWriter::begin_writing_trace_events(&mut *writer, &events_path)
+        .map_err(|e| eyre!("{e}"))?;
+
+    record_snapshots_into_writer(
+        snapshots,
+        source_locations,
+        source_path,
+        &mut *writer,
+        listing,
+    )?;
+
+    TraceWriter::finish_writing_trace_events(&mut *writer).map_err(|e| eyre!("{e}"))?;
+    writer
+        .write_meta_dat("codetracer-solana-recorder")
+        .map_err(|e| eyre!("{e}"))?;
+    writer.close().map_err(|e| eyre!("{e}"))?;
     Ok(())
 }
 
@@ -1820,6 +1921,20 @@ pub fn record_from_snapshots_into_writer(
     source_path: &Path,
     writer: &mut dyn TraceWriter,
 ) -> Result<()> {
+    record_snapshots_into_writer(snapshots, source_locations, source_path, writer, None)
+}
+
+fn listing_step(listing_path: Option<&str>, file_str: &str) -> bool {
+    listing_path.is_some_and(|p| p == file_str)
+}
+
+fn record_snapshots_into_writer(
+    snapshots: &[RegisterSnapshot],
+    source_locations: &[(u64, &str, u32, Option<u32>)],
+    source_path: &Path,
+    writer: &mut dyn TraceWriter,
+    listing: Option<(&Listing, &str)>,
+) -> Result<()> {
     // Build a PC -> (file, line, column) lookup.
     let pc_to_loc: std::collections::HashMap<u64, (&str, u32, Option<u32>)> = source_locations
         .iter()
@@ -1910,11 +2025,15 @@ pub fn record_from_snapshots_into_writer(
     // matches the legacy behaviour for tests that pass synthetic
     // source paths (no source file on disk) or visit lines outside any
     // `fn` declaration.
+    let listing_path = listing.map(|(_, path)| path);
     let outer_fn_name: String = snapshots
         .iter()
         .find_map(|snap| {
             let pc = snap.pc();
-            let &(_file, line, _column) = pc_to_loc.get(&pc)?;
+            let &(file, line, _column) = pc_to_loc.get(&pc)?;
+            if listing_step(listing_path, file) {
+                return None;
+            }
             model.function_at(line).map(str::to_string)
         })
         .unwrap_or_else(|| "main".to_string());
@@ -1970,7 +2089,11 @@ pub fn record_from_snapshots_into_writer(
     // §"Column Encoding").  Outside column-aware mode this stays at
     // `None` and the legacy line-only dedupe applies.
     let mut prev_column: Option<u32> = None;
+    let mut prev_path: Option<PathBuf> = None;
     let mut prev_pc: Option<u64> = None;
+    let mut prev_was_listing = false;
+    let mut listing_returns: Vec<usize> = Vec::new();
+    let mut last_step_was_listing = false;
 
     // Track the most recently synthesised `Err`-shaped return value so
     // `?`-propagation in the caller can re-emit it without re-parsing
@@ -1979,7 +2102,7 @@ pub fn record_from_snapshots_into_writer(
     // to `None` whenever a non-error return is emitted.
     let mut last_err_return: Option<ValueRecord> = None;
 
-    for snap in snapshots {
+    for (snap_idx, snap) in snapshots.iter().enumerate() {
         let pc = snap.pc();
 
         // Look up source location for this PC.
@@ -1987,16 +2110,20 @@ pub fn record_from_snapshots_into_writer(
             Some(&(f, l, c)) => (f, l, c),
             None => continue, // No source mapping; skip.
         };
+        let on_listing = listing_step(listing_path, file_str);
 
         // Silently absorb third-party snapshots: advance prev_pc so the
         // next user-source landing sees a continuous flow, but emit no Step / Value / Call
         // events for them.  See the loop preamble for rationale.
-        if is_third_party_for_user(
-            &paths.source_path_str,
-            file_str,
-            paths.user_crate_root.as_deref(),
-        ) {
+        if !on_listing
+            && is_third_party_for_user(
+                &paths.source_path_str,
+                file_str,
+                paths.user_crate_root.as_deref(),
+            )
+        {
             prev_pc = Some(pc);
+            prev_was_listing = false;
             continue;
         }
 
@@ -2009,7 +2136,12 @@ pub fn record_from_snapshots_into_writer(
         // passing synthetic source paths with no real source file), we
         // fall back to the legacy "any forward/backward jump > 2"
         // heuristic so existing test_comprehensive scenarios stay green.
-        if let Some(prev) = prev_pc {
+        // Listing positions never use this heuristic: the listing itself
+        // says which instruction is a call and which is an exit.
+        if !on_listing
+            && !prev_was_listing
+            && let Some(prev) = prev_pc
+        {
             let pc_diff = if pc > prev { pc - prev } else { prev - pc };
             if pc_diff > 2 {
                 let prev_fn = prev_line.and_then(|l| model.function_at(l));
@@ -2097,12 +2229,11 @@ pub fn record_from_snapshots_into_writer(
         // fire, and same-line column changes fire too so column-aware
         // navigation can land on each statement of a multi-statement
         // line.
+        let step_path = paths.ensure(writer, file_str);
+        let file_changed = prev_path.as_ref() != Some(&step_path);
         let line_changed = prev_line != Some(line);
         let column_changed = column.is_some() && prev_column != column;
-        if line_changed || column_changed {
-            // One path string per file, the anchor's for the anchor: see
-            // `canonical_step_path`.
-            let step_path = paths.ensure(writer, file_str);
+        if file_changed || line_changed || column_changed {
             // Offer the column only for a file the writer can address one in.
             let column = if paths.has_table(&step_path) {
                 column
@@ -2121,11 +2252,15 @@ pub fn record_from_snapshots_into_writer(
             // the per-register Int emission so the synthesised
             // structured variable appears alongside its formal name in
             // the step's variable list (rather than after the r0..r10
-            // block).
-            synthesise_step_events(&model, writer, line);
+            // block).  A listing line is never looked up in a source file.
+            if !on_listing {
+                synthesise_step_events(&model, writer, line);
+            }
 
             prev_line = Some(line);
             prev_column = column;
+            prev_path = Some(step_path);
+            last_step_was_listing = on_listing;
         }
 
         // Emit register values as variables (r0 through r10).
@@ -2135,7 +2270,44 @@ pub fn record_from_snapshots_into_writer(
             TraceWriter::register_variable_with_full_value(writer, &name, value);
         }
 
+        if on_listing && let Some((listing, listing_file)) = listing {
+            let next_pc = snapshots.get(snap_idx + 1).map(|s| s.pc() as usize);
+            match listing.flow_of(pc as usize) {
+                Flow::Call { .. } => {
+                    if next_pc.is_some_and(|n| n != pc as usize + 1) {
+                        let target = next_pc.unwrap();
+                        let callee_path = paths.ensure(writer, listing_file);
+                        let callee_fn_id = TraceWriter::ensure_function_id(
+                            writer,
+                            &listing.function_name(target),
+                            &callee_path,
+                            Line(listing.line_of(target) as i64),
+                        );
+                        TraceWriter::register_call(writer, callee_fn_id, vec![]);
+                        listing_returns.push(pc as usize + 1);
+                    }
+                }
+                Flow::Exit => {
+                    if let (Some(&ret), Some(n)) = (listing_returns.last(), next_pc)
+                        && n == ret
+                    {
+                        listing_returns.pop();
+                        TraceWriter::register_return(
+                            writer,
+                            unsigned_value(snap.reg(0), type_ids.int),
+                        );
+                    }
+                }
+                Flow::Plain => {}
+            }
+        }
+
         prev_pc = Some(pc);
+        prev_was_listing = on_listing;
+    }
+
+    for _ in listing_returns {
+        TraceWriter::register_return(writer, NONE_VALUE);
     }
 
     // Emit return for the main function.  When the last visited line
@@ -2143,17 +2315,22 @@ pub fn record_from_snapshots_into_writer(
     // expression, the synthesiser surfaces the typed Variant return so
     // a stepping debugger sees the same shape an in-VM run would emit
     // (e.g. `?`-propagated `Err(..)` re-emerging from the outer fn).
-    let final_return = prev_line
-        .and_then(|l| {
-            synthesise_return_value_with_propagation(
-                &model,
-                l,
-                &mut type_ids,
-                writer,
-                last_err_return.as_ref(),
-            )
-        })
-        .unwrap_or(NONE_VALUE);
+    // A listing position is never looked up in a source file.
+    let final_return = if last_step_was_listing {
+        NONE_VALUE
+    } else {
+        prev_line
+            .and_then(|l| {
+                synthesise_return_value_with_propagation(
+                    &model,
+                    l,
+                    &mut type_ids,
+                    writer,
+                    last_err_return.as_ref(),
+                )
+            })
+            .unwrap_or(NONE_VALUE)
+    };
     TraceWriter::register_return(writer, final_return);
 
     Ok(())

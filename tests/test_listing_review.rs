@@ -45,7 +45,7 @@ struct Decoded {
     functions: Vec<String>,
     steps: Vec<Step>,
     calls: Vec<String>,
-    returns: Vec<Option<u64>>,
+    returns: Vec<ValueRecord>,
     events: Vec<(String, String)>,
 }
 
@@ -59,9 +59,7 @@ fn unsigned_of(value: &ValueRecord) -> Option<u64> {
     match value {
         ValueRecord::Int { i, .. } if *i >= 0 => Some(*i as u64),
         ValueRecord::BigInt {
-            b,
-            negative: false,
-            ..
+            b, negative: false, ..
         } => {
             let mut bytes = [0u8; 8];
             let start = 8usize.saturating_sub(b.len());
@@ -108,7 +106,7 @@ fn decode_recording(out_dir: &Path) -> Decoded {
                 decoded.calls.push(name);
             }
             TraceLowLevelEvent::Return(r) => {
-                decoded.returns.push(unsigned_of(&r.return_value));
+                decoded.returns.push(r.return_value.clone());
             }
             TraceLowLevelEvent::Step(s) => {
                 let path = decoded
@@ -229,7 +227,8 @@ fn listing_does_not_overwrite_a_stripped_sbf_program() {
         program.display()
     );
     assert_eq!(
-        after, elf,
+        after,
+        elf,
         "the listing must not overwrite the program file {}",
         program.display()
     );
@@ -450,7 +449,10 @@ fn stripped_deploy_copy_does_not_use_sibling_lib_rs_as_the_source_model() {
         decoded.calls
     );
     assert!(
-        decoded.returns.iter().all(|v| v.is_none()),
+        decoded
+            .returns
+            .iter()
+            .all(|v| !matches!(v, ValueRecord::Variant { .. } | ValueRecord::Error { .. })),
         "return values must not be synthesised from lib.rs; returns: {:?}",
         decoded.returns
     );
@@ -569,7 +571,8 @@ fn stripped_token_calls_and_returns_follow_the_listing() {
     assert!(
         stepped
             .iter()
-            .any(|s| path_ends_with(&s.path, ".sbf") || s.path.to_string_lossy().contains(".listing")),
+            .any(|s| path_ends_with(&s.path, ".sbf")
+                || s.path.to_string_lossy().contains(".listing")),
         "steps must land on the listing; paths: {:?}",
         decoded.paths
     );
@@ -585,17 +588,24 @@ fn stripped_token_calls_and_returns_follow_the_listing() {
         decoded.calls
     );
 
-    // One entry frame plus one frame per internal call the listing names.
+    // `<toplevel>` is opened by `start`; then the entry frame; then one
+    // frame per internal call the listing names.
+    let named_calls: Vec<&str> = decoded
+        .calls
+        .iter()
+        .map(String::as_str)
+        .filter(|n| *n != "<toplevel>")
+        .collect();
     assert_eq!(
-        decoded.calls.len(),
+        named_calls.len(),
         1 + internal_calls,
         "calls must be the entry frame plus listing calls, not every jump > 2; calls: {:?}",
         decoded.calls
     );
-    // Matching listing exits plus the recorder's closing return of the entry.
+    // Matching listing exits, the entry return, and the toplevel return.
     assert_eq!(
         decoded.returns.len(),
-        exit_returns + 1,
+        exit_returns + 2,
         "returns must follow listing exits, not backward branches; returns: {}",
         decoded.returns.len()
     );
