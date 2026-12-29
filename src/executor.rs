@@ -101,8 +101,16 @@ impl HasSyscallState for RecorderContext {
 /// # Returns
 ///
 /// The register trace as raw bytes (each row = 12 × u64 = 96 bytes).
+///
+/// Returns `Err` when the VM itself failed (fault, instruction limit,
+/// abort). The snapshots collected up to that point are discarded here;
+/// [`execute_with_memory_trace`] keeps them on the [`ExecutionTrace`].
 pub fn execute_with_tracing(elf_data: &[u8], compute_budget: u64) -> Result<Vec<u8>> {
-    Ok(execute_with_memory_trace(elf_data, compute_budget)?.regs)
+    let exec = execute_with_memory_trace(elf_data, compute_budget)?;
+    if let Some(err) = exec.vm_error {
+        eyre::bail!("SBF VM execution failed: {err}");
+    }
+    Ok(exec.regs)
 }
 
 /// Everything one execution of a program leaves behind for the recorder:
@@ -137,6 +145,9 @@ pub struct ExecutionTrace {
     /// Whether the program bumps its own stack frame (`add r10, -N` in the
     /// prologue) instead of the VM moving `r10` to a fresh fixed frame.
     pub manual_stack_frames: bool,
+    /// The VM error, if `execute_program` returned `Err`. The register
+    /// snapshots up to the fault are still in [`Self::regs`].
+    pub vm_error: Option<String>,
 }
 
 /// Execute a compiled SBF ELF and capture an [`ExecutionTrace`].
@@ -262,6 +273,13 @@ pub fn execute_with_memory_trace(elf_data: &[u8], compute_budget: u64) -> Result
 
     let syscall_writes = context.syscall_state.mem_writes.take();
     let syscall_log = context.syscall_state.log.take();
+    // Keep the snapshots even when the VM failed: a recording of the
+    // run up to the fault is what the user debugs. The error travels
+    // with the trace so the CLI can still refuse a zero exit status.
+    let vm_error = match result {
+        solana_sbpf::error::ProgramResult::Err(e) => Some(format!("{e:?}")),
+        solana_sbpf::error::ProgramResult::Ok(_) => None,
+    };
     Ok(ExecutionTrace {
         regs: regs_data,
         text: executable.get_text_bytes().1.to_vec(),
@@ -270,5 +288,6 @@ pub fn execute_with_memory_trace(elf_data: &[u8], compute_budget: u64) -> Result
         syscall_log,
         moved_memory_instructions: sbpf_version.move_memory_instruction_classes(),
         manual_stack_frames: sbpf_version.manual_stack_frame_bump(),
+        vm_error,
     })
 }
