@@ -252,9 +252,11 @@ fn record_rejects_elf_magic_only() {
         .output()
         .expect("failed to run");
 
-    // This should either succeed (legacy placeholder mode since no --regs)
-    // or fail during ELF processing. The key is it doesn't crash.
-    let _status = output.status;
+    assert!(
+        !output.status.success(),
+        "record should fail for a file that is only the ELF magic; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// Verify that the record subcommand with --regs but nonexistent regs file fails.
@@ -849,4 +851,863 @@ fn test_help_mentions_ct_print() {
         help.contains("ct print"),
         "--help must mention `ct print` as the conversion tool; got:\n{help}"
     );
+}
+
+// ===========================================================================
+// Status, documented options, and DISABLED input checks
+// ===========================================================================
+
+/// SBF instruction: 8 bytes, little-endian (`opc`, regs, `off`, `imm`).
+fn sbf_insn(opc: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+    let mut insn = [0u8; 8];
+    insn[0] = opc;
+    insn[1] = (dst & 0x0f) | ((src & 0x0f) << 4);
+    insn[2..4].copy_from_slice(&off.to_le_bytes());
+    insn[4..8].copy_from_slice(&imm.to_le_bytes());
+    insn
+}
+
+/// Write a loadable SBPF v0 shared object whose `.text` is `text`.
+///
+/// The CLI `record` path loads the file through `solana-sbpf`, so a
+/// header-only ELF is not enough: the object needs `ET_DYN`, `EM_BPF`,
+/// and a single `.text` section the lenient loader accepts.
+fn write_sbpf_program(path: &Path, text: &[u8]) {
+    let text_off: u64 = 64;
+    let shstrtab = b"\0.text\0.shstrtab\0";
+    let shstrtab_off = text_off + text.len() as u64;
+    let shoff = (shstrtab_off + shstrtab.len() as u64 + 7) & !7;
+
+    let mut elf = vec![0u8; shoff as usize + 3 * 64];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EV_CURRENT
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    elf[18..20].copy_from_slice(&247u16.to_le_bytes()); // EM_BPF
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&text_off.to_le_bytes()); // e_entry
+    elf[40..48].copy_from_slice(&shoff.to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+    elf[60..62].copy_from_slice(&3u16.to_le_bytes());
+    elf[62..64].copy_from_slice(&2u16.to_le_bytes());
+    elf[text_off as usize..text_off as usize + text.len()].copy_from_slice(text);
+    elf[shstrtab_off as usize..shstrtab_off as usize + shstrtab.len()].copy_from_slice(shstrtab);
+
+    fn write_shdr(
+        elf: &mut [u8],
+        at: usize,
+        name: u32,
+        typ: u32,
+        flags: u64,
+        addr: u64,
+        off: u64,
+        size: u64,
+        align: u64,
+    ) {
+        elf[at..at + 4].copy_from_slice(&name.to_le_bytes());
+        elf[at + 4..at + 8].copy_from_slice(&typ.to_le_bytes());
+        elf[at + 8..at + 16].copy_from_slice(&flags.to_le_bytes());
+        elf[at + 16..at + 24].copy_from_slice(&addr.to_le_bytes());
+        elf[at + 24..at + 32].copy_from_slice(&off.to_le_bytes());
+        elf[at + 32..at + 40].copy_from_slice(&size.to_le_bytes());
+        elf[at + 48..at + 56].copy_from_slice(&align.to_le_bytes());
+    }
+
+    let sh_text = shoff as usize + 64;
+    write_shdr(
+        &mut elf,
+        sh_text,
+        1,
+        1,
+        6,
+        text_off,
+        text_off,
+        text.len() as u64,
+        8,
+    );
+    let sh_str = shoff as usize + 128;
+    write_shdr(
+        &mut elf,
+        sh_str,
+        7,
+        3,
+        0,
+        0,
+        shstrtab_off,
+        shstrtab.len() as u64,
+        1,
+    );
+    std::fs::write(path, elf).expect("write SBF ELF fixture");
+}
+
+fn write_ok_program(path: &Path) {
+    // mov64 r0, 0; exit
+    let mut text = Vec::new();
+    text.extend_from_slice(&sbf_insn(0xb7, 0, 0, 0, 0));
+    text.extend_from_slice(&sbf_insn(0x95, 0, 0, 0, 0));
+    write_sbpf_program(path, &text);
+}
+
+fn write_faulting_program(path: &Path) {
+    // mov64 r1, 0; ldxdw r0, [r1+0]; exit  — load from address 0 faults.
+    let mut text = Vec::new();
+    text.extend_from_slice(&sbf_insn(0xb7, 1, 0, 0, 0));
+    text.extend_from_slice(&sbf_insn(0x79, 0, 1, 0, 0));
+    text.extend_from_slice(&sbf_insn(0x95, 0, 0, 0, 0));
+    write_sbpf_program(path, &text);
+}
+
+fn write_infinite_loop_program(path: &Path) {
+    // ja -1 — spins until the instruction meter is exhausted.
+    write_sbpf_program(path, &sbf_insn(0x05, 0, 0, -1, 0));
+}
+
+fn out_dir_has_ct(out_dir: &Path) -> bool {
+    std::fs::read_dir(out_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .any(|e| e.path().extension().is_some_and(|ext| ext == "ct"))
+}
+
+/// A VM fault still writes the partial trace, and the process status is
+/// not 0: the recording is useful, the run did not succeed.
+#[test]
+fn record_failed_vm_run_writes_trace_and_exits_nonzero() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let elf = tmp.path().join("fault.so");
+    write_faulting_program(&elf);
+    let out_dir = tmp.path().join("traces");
+
+    let output = cargo_bin()
+        .args(["record", "-o"])
+        .arg(&out_dir)
+        .arg(&elf)
+        .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        !output.status.success(),
+        "record of a program that faults in the VM must not exit 0; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        out_dir_has_ct(&out_dir),
+        "the partial recording of a failed run must still be written; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Hitting the instruction limit is a failed run: keep the trace, status
+/// is not 0.
+#[test]
+fn record_instruction_limit_writes_trace_and_exits_nonzero() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let elf = tmp.path().join("loop.so");
+    write_infinite_loop_program(&elf);
+    let out_dir = tmp.path().join("traces");
+
+    let output = cargo_bin()
+        .args(["record", "-o"])
+        .arg(&out_dir)
+        .arg(&elf)
+        .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        !output.status.success(),
+        "record of a program that reaches the instruction limit must not exit 0; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        out_dir_has_ct(&out_dir),
+        "the partial recording of an instruction-limit run must still be written; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// README: `record --regs trace.regs --elf program.so`. The positional
+/// ELF is not required when `--elf` names the program.
+#[test]
+fn record_readme_regs_and_elf_flags_succeed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let elf = tmp.path().join("program.so");
+    write_minimal_sbf_elf(&elf);
+    let regs = tmp.path().join("trace.regs");
+    std::fs::write(&regs, build_synthetic_regs()).unwrap();
+    let out_dir = tmp.path().join("traces");
+
+    let output = cargo_bin()
+        .args(["record", "--regs"])
+        .arg(&regs)
+        .args(["--elf"])
+        .arg(&elf)
+        .args(["--out-dir"])
+        .arg(&out_dir)
+        .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        output.status.success(),
+        "README command `record --regs … --elf …` must succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        out_dir_has_ct(&out_dir),
+        "README record command must write a .ct bundle"
+    );
+}
+
+/// `--elf` without `--regs` must still be honoured: a missing file is
+/// noticed, and a present file is accepted as the program when the
+/// positional ELF is omitted.
+#[test]
+fn record_elf_flag_without_regs_is_honoured() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let program = tmp.path().join("program.so");
+    write_ok_program(&program);
+    let out_dir = tmp.path().join("traces");
+
+    let missing = cargo_bin()
+        .args(["record"])
+        .arg(&program)
+        .args(["--elf", "/nonexistent/unstripped.so", "--out-dir"])
+        .arg(&out_dir)
+        .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run");
+    assert!(
+        !missing.status.success(),
+        "`--elf` naming a missing file must fail even without `--regs`; stderr: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    let out_dir_elf_only = tmp.path().join("traces-elf-only");
+    let elf_only = cargo_bin()
+        .args(["record", "--elf"])
+        .arg(&program)
+        .args(["--out-dir"])
+        .arg(&out_dir_elf_only)
+        .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run");
+    assert!(
+        elf_only.status.success(),
+        "`record --elf program.so` must execute that ELF; stderr: {}",
+        String::from_utf8_lossy(&elf_only.stderr)
+    );
+    assert!(
+        out_dir_has_ct(&out_dir_elf_only),
+        "`record --elf` must write a .ct bundle"
+    );
+}
+
+/// DISABLED still validates `replay --signature` locally. An ill-formed
+/// signature is refused without contacting RPC.
+#[test]
+fn disabled_replay_rejects_invalid_signature_without_network() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let output = cargo_bin()
+        .args([
+            "replay",
+            "--signature",
+            "deadbeef",
+            "--rpc-url",
+            "http://127.0.0.1:1",
+            "--out-dir",
+        ])
+        .arg(tmp.path().join("out"))
+        .env("CODETRACER_SOLANA_RECORDER_DISABLED", "1")
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        !output.status.success(),
+        "DISABLED replay with an invalid signature must not exit 0; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A well-formed signature with DISABLED must skip without fetching:
+/// an unreachable RPC URL is never contacted.
+#[test]
+fn disabled_replay_skips_without_contacting_rpc() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // 64 zero bytes in base-58: a syntactically valid signature (leading
+    // zero bytes encode as `1`).
+    let signature = "1".repeat(64);
+    let output = cargo_bin()
+        .args([
+            "replay",
+            "--signature",
+            &signature,
+            "--rpc-url",
+            "http://127.0.0.1:1",
+            "--out-dir",
+        ])
+        .arg(tmp.path().join("out"))
+        .env("CODETRACER_SOLANA_RECORDER_DISABLED", "1")
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        output.status.success(),
+        "DISABLED replay with a valid signature must skip without RPC; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// DISABLED still notices a missing `--bundle` file.
+#[test]
+fn disabled_replay_bundle_rejects_missing_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let output = cargo_bin()
+        .args([
+            "replay-bundle",
+            "--bundle",
+            "/nonexistent/bundle.json",
+            "--out-dir",
+        ])
+        .arg(tmp.path().join("out"))
+        .env("CODETRACER_SOLANA_RECORDER_DISABLED", "1")
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        !output.status.success(),
+        "DISABLED replay-bundle with a missing file must not exit 0; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// DISABLED still notices a missing `--regs` file.
+#[test]
+fn disabled_record_rejects_missing_regs_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let elf = tmp.path().join("program.so");
+    write_minimal_sbf_elf(&elf);
+    let output = cargo_bin()
+        .args(["record", "--regs", "/nonexistent/trace.regs", "--out-dir"])
+        .arg(tmp.path().join("out"))
+        .arg(&elf)
+        .env("CODETRACER_SOLANA_RECORDER_DISABLED", "1")
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        !output.status.success(),
+        "DISABLED record with a missing --regs file must not exit 0; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// DISABLED applies to `replay-stream`: recording is skipped, and
+/// malformed input is still refused.
+#[test]
+fn disabled_replay_stream_skips_recording_and_checks_input() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp.path().join("stream-out");
+
+    let skipped = cargo_bin()
+        .args(["replay-stream", "--out-dir"])
+        .arg(&out_dir)
+        .env("CODETRACER_SOLANA_RECORDER_DISABLED", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"{\"op\":\"init\",\"sysvars\":[],\"features\":[]}\n")?;
+            child.wait_with_output()
+        })
+        .expect("failed to run replay-stream");
+
+    assert!(
+        skipped.status.success(),
+        "DISABLED replay-stream with valid input must exit 0; stderr: {}",
+        String::from_utf8_lossy(&skipped.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&skipped.stderr);
+    assert!(
+        stderr.contains("CODETRACER_SOLANA_RECORDER_DISABLED"),
+        "DISABLED replay-stream must report that recording was skipped; stderr: {stderr}"
+    );
+    assert!(
+        !out_dir.join("traces").exists() && !out_dir.join("verdicts.jsonl").exists(),
+        "DISABLED replay-stream must not write replay artefacts"
+    );
+
+    let bad = cargo_bin()
+        .args(["replay-stream", "--out-dir"])
+        .arg(tmp.path().join("stream-bad"))
+        .env("CODETRACER_SOLANA_RECORDER_DISABLED", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"this is not a stream operation\n")?;
+            child.wait_with_output()
+        })
+        .expect("failed to run replay-stream");
+
+    assert!(
+        !bad.status.success(),
+        "DISABLED replay-stream must still reject malformed input; stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
+
+/// Time limit for a protocol step or a replay that should finish promptly.
+/// A hang is a failure: the test panics instead of blocking forever.
+const CLI_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn spawn_stdout_lines(
+    stdout: std::process::ChildStdout,
+) -> std::sync::mpsc::Receiver<std::io::Result<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn read_line_timeout(
+    rx: &std::sync::mpsc::Receiver<std::io::Result<String>>,
+    what: &str,
+) -> String {
+    match rx.recv_timeout(CLI_STEP_TIMEOUT) {
+        Ok(Ok(line)) if !line.trim().is_empty() => line,
+        Ok(Ok(_)) => panic!("{what}: stdout closed before an answer arrived"),
+        Ok(Err(e)) => panic!("{what}: failed to read answer: {e}"),
+        Err(_) => panic!("{what}: timed out waiting for an answer (hang)"),
+    }
+}
+
+fn wait_child_timeout(child: &mut std::process::Child, what: &str) -> std::process::ExitStatus {
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status,
+            Ok(None) if start.elapsed() > CLI_STEP_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{what}: timed out waiting for the process to exit (hang)");
+            }
+            Ok(None) => {
+                // Yield until the child exits or the time limit is reached.
+                // This is a poll, not a sleep used as synchronisation.
+                std::thread::yield_now();
+            }
+            Err(e) => panic!("{what}: wait failed: {e}"),
+        }
+    }
+}
+
+fn json_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    // Compact serde_json output: `"key":value`. Enough to check protocol shape
+    // without pulling serde_json into this integration test.
+    let needle = format!("\"{key}\":");
+    let rest = line.split(&needle).nth(1)?;
+    Some(rest.trim_start())
+}
+
+/// DISABLED `replay-stream` must answer each operation before stdin is
+/// closed. The protocol is one answer per operation: a caller that writes
+/// `init` and waits would otherwise hang.
+#[test]
+fn disabled_replay_stream_answers_each_operation_before_stdin_closes() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp.path().join("stream-interactive");
+
+    let mut child = cargo_bin()
+        .args(["replay-stream", "--out-dir"])
+        .arg(&out_dir)
+        .env("CODETRACER_SOLANA_RECORDER_DISABLED", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn DISABLED replay-stream");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let answers = spawn_stdout_lines(child.stdout.take().expect("stdout"));
+
+    stdin
+        .write_all(b"{\"op\":\"init\",\"sysvars\":[],\"features\":[]}\n")
+        .expect("write init");
+    stdin.flush().expect("flush init");
+
+    let init_answer = read_line_timeout(&answers, "DISABLED replay-stream init");
+    assert!(
+        json_field(&init_answer, "op").is_some_and(|v| v.starts_with("\"init\"")),
+        "DISABLED init answer must have the same shape as normal mode (op=init); got {init_answer}"
+    );
+    assert!(
+        json_field(&init_answer, "ok").is_some_and(|v| v.starts_with("true")),
+        "DISABLED init answer must report ok; got {init_answer}"
+    );
+
+    stdin.write_all(b"{\"op\":\"held\"}\n").expect("write held");
+    stdin.flush().expect("flush held");
+
+    let held_answer = read_line_timeout(&answers, "DISABLED replay-stream held");
+    assert!(
+        json_field(&held_answer, "op").is_some_and(|v| v.starts_with("\"held\"")),
+        "DISABLED held answer must have the same shape as normal mode (op=held); got {held_answer}"
+    );
+    assert!(
+        json_field(&held_answer, "held").is_some(),
+        "DISABLED held answer must include the held count; got {held_answer}"
+    );
+
+    drop(stdin);
+    let status = wait_child_timeout(&mut child, "DISABLED replay-stream exit");
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        use std::io::Read;
+        let _ = err.read_to_string(&mut stderr);
+    }
+    assert!(
+        status.success(),
+        "DISABLED replay-stream must exit 0 after answering; stderr: {stderr}"
+    );
+    assert!(
+        !out_dir.join("traces").exists() && !out_dir.join("verdicts.jsonl").exists(),
+        "DISABLED replay-stream must not write replay artefacts"
+    );
+}
+
+fn empty_replay_bundle_json() -> &'static str {
+    "{\"format\":\"codetracer-solana/replay-bundle@1\",\"cluster\":\"test\",\"sysvars\":[],\"features\":[],\"accounts\":[],\"transactions\":[]}\n"
+}
+
+fn assert_bundle_replay_wrote_outputs(out_dir: &Path, stderr: &str) {
+    assert!(
+        out_dir.join("verdicts.jsonl").is_file(),
+        "replay-bundle must write verdicts.jsonl; stderr: {stderr}"
+    );
+    assert!(
+        out_dir.join("held-state.json").is_file(),
+        "replay-bundle must write held-state.json; stderr: {stderr}"
+    );
+}
+
+/// `replay-bundle --bundle /dev/stdin` must read the pipe once. A second
+/// open sees EOF and the replay never runs.
+#[test]
+fn replay_bundle_reads_stdin_once() {
+    #[cfg(not(unix))]
+    {
+        eprintln!(
+            "skip replay_bundle_reads_stdin_once: /dev/stdin is a Unix path; \
+             Windows has no equivalent the CLI can open twice by name"
+        );
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_dir = tmp.path().join("from-stdin");
+        let mut child = cargo_bin()
+            .args(["replay-bundle", "--bundle", "/dev/stdin", "--out-dir"])
+            .arg(&out_dir)
+            .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn replay-bundle");
+
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(empty_replay_bundle_json().as_bytes())
+            .expect("write bundle to stdin");
+
+        let status = wait_child_timeout(&mut child, "replay-bundle /dev/stdin");
+        let mut stderr = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            use std::io::Read;
+            let _ = err.read_to_string(&mut stderr);
+        }
+        assert!(
+            status.success(),
+            "replay-bundle --bundle /dev/stdin must succeed when the bundle is piped in; stderr: {stderr}"
+        );
+        assert_bundle_replay_wrote_outputs(&out_dir, &stderr);
+    }
+}
+
+/// A named pipe writer that is guaranteed to be unblocked and joined without
+/// blocking even if the child exits early or times out.
+#[cfg(unix)]
+struct FifoWriterGuard {
+    fifo: PathBuf,
+    writer: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+#[cfg(unix)]
+impl FifoWriterGuard {
+    fn spawn(fifo: PathBuf, payload: Vec<u8>) -> Self {
+        use std::io::Write;
+        let writer_fifo = fifo.clone();
+        let writer = std::thread::spawn(move || -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&writer_fifo)?;
+            file.write_all(&payload)
+        });
+        Self {
+            fifo,
+            writer: Some(writer),
+        }
+    }
+
+    fn finish(mut self) -> Option<std::io::Result<()>> {
+        self.join_nonblocking()
+    }
+
+    fn join_nonblocking(&mut self) -> Option<std::io::Result<()>> {
+        use std::time::{Duration, Instant};
+        let handle = self.writer.take()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() && Instant::now() < deadline {
+            // Opening a POSIX FIFO with `O_RDWR` never blocks even when no
+            // writer is present, while immediately unblocking a writer still
+            // waiting in `open(O_WRONLY)` (and dropping the handle closes the
+            // read end so a blocked write finishes with EPIPE).
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.fifo);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if handle.is_finished() {
+            Some(handle.join().expect("fifo writer thread panicked"))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FifoWriterGuard {
+    fn drop(&mut self) {
+        let _ = self.join_nonblocking();
+    }
+}
+
+/// A named pipe can be opened only while a writer is present. Opening the
+/// bundle twice hangs on the second open.
+#[test]
+fn replay_bundle_reads_named_pipe_once() {
+    #[cfg(not(unix))]
+    {
+        eprintln!(
+            "skip replay_bundle_reads_named_pipe_once: POSIX FIFOs (mkfifo) \
+             are not available on this platform"
+        );
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::process::Stdio;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fifo = tmp.path().join("bundle.fifo");
+        let mkfifo = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(mkfifo.success(), "mkfifo must create the named pipe");
+
+        let out_dir = tmp.path().join("from-fifo");
+        let mut child = cargo_bin()
+            .args(["replay-bundle", "--bundle"])
+            .arg(&fifo)
+            .args(["--out-dir"])
+            .arg(&out_dir)
+            .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn replay-bundle");
+
+        let writer =
+            FifoWriterGuard::spawn(fifo.clone(), empty_replay_bundle_json().as_bytes().to_vec());
+
+        let status = wait_child_timeout(&mut child, "replay-bundle named pipe");
+        let write_res = writer.finish();
+        let mut stderr = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            use std::io::Read;
+            let _ = err.read_to_string(&mut stderr);
+        }
+        assert!(
+            status.success(),
+            "replay-bundle must read a named pipe once and finish; stderr: {stderr}"
+        );
+        write_res
+            .expect("fifo writer should finish within deadline")
+            .expect("fifo write should succeed");
+        assert_bundle_replay_wrote_outputs(&out_dir, &stderr);
+    }
+}
+
+/// `--elf` pointing at a named pipe that is written once must be read once
+/// (both with `--regs` and when executing the positional program directly).
+#[test]
+fn record_elf_override_reads_named_pipe_once() {
+    #[cfg(not(unix))]
+    {
+        eprintln!(
+            "skip record_elf_override_reads_named_pipe_once: POSIX FIFOs (mkfifo) \
+             are not available on this platform"
+        );
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::process::Stdio;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let program = tmp.path().join("program.so");
+        write_ok_program(&program);
+        let elf_bytes = std::fs::read(&program).expect("read program bytes");
+        let regs = tmp.path().join("trace.regs");
+        std::fs::write(&regs, build_synthetic_regs()).expect("write regs");
+
+        // Case 1: `record program.so --regs trace.regs --elf debug.fifo`
+        let fifo_regs = tmp.path().join("debug-regs.fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo_regs)
+                .status()
+                .expect("run mkfifo")
+                .success(),
+            "mkfifo must create debug-regs.fifo"
+        );
+        let out_regs = tmp.path().join("out-regs");
+        let mut child = cargo_bin()
+            .args(["record"])
+            .arg(&program)
+            .args(["--regs"])
+            .arg(&regs)
+            .args(["--elf"])
+            .arg(&fifo_regs)
+            .args(["--out-dir"])
+            .arg(&out_regs)
+            .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn record --regs --elf fifo");
+        let writer = FifoWriterGuard::spawn(fifo_regs.clone(), elf_bytes.clone());
+        let status = wait_child_timeout(&mut child, "record --regs --elf named pipe");
+        let write_res = writer.finish();
+        let mut stderr = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            use std::io::Read;
+            let _ = err.read_to_string(&mut stderr);
+        }
+        assert!(
+            status.success(),
+            "record --regs --elf debug.fifo must read the FIFO once and succeed; stderr: {stderr}"
+        );
+        write_res
+            .expect("fifo writer should finish within deadline")
+            .expect("fifo write should succeed");
+        assert!(
+            out_dir_has_ct(&out_regs),
+            "record --regs --elf debug.fifo must write a .ct bundle"
+        );
+
+        // Case 2: `record program.so --elf debug.fifo` (VM execution path)
+        let fifo_vm = tmp.path().join("debug-vm.fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo_vm)
+                .status()
+                .expect("run mkfifo")
+                .success(),
+            "mkfifo must create debug-vm.fifo"
+        );
+        let out_vm = tmp.path().join("out-vm");
+        let mut child = cargo_bin()
+            .args(["record"])
+            .arg(&program)
+            .args(["--elf"])
+            .arg(&fifo_vm)
+            .args(["--out-dir"])
+            .arg(&out_vm)
+            .env_remove("CODETRACER_SOLANA_RECORDER_DISABLED")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn record --elf fifo");
+        let writer = FifoWriterGuard::spawn(fifo_vm.clone(), elf_bytes);
+        let status = wait_child_timeout(&mut child, "record --elf named pipe");
+        let write_res = writer.finish();
+        let mut stderr = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            use std::io::Read;
+            let _ = err.read_to_string(&mut stderr);
+        }
+        assert!(
+            status.success(),
+            "record program.so --elf debug.fifo must read the FIFO once and succeed; stderr: {stderr}"
+        );
+        write_res
+            .expect("fifo writer should finish within deadline")
+            .expect("fifo write should succeed");
+        assert!(
+            out_dir_has_ct(&out_vm),
+            "record program.so --elf debug.fifo must write a .ct bundle"
+        );
+    }
 }
