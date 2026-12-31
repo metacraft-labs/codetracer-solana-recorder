@@ -22,13 +22,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use codetracer_trace_types::{EventLogKind, Line, NONE_VALUE, TypeKind, ValueRecord};
+use codetracer_trace_types::{EventLogKind, Line, NONE_VALUE, TypeKind};
 use codetracer_trace_writer_nim::trace_writer::TraceWriter;
 use codetracer_trace_writer_nim::{NimTraceWriter, TraceEventsFileFormat};
 use eyre::{Result, eyre};
 
 use super::engine::{InstructionRecord, TxExecution};
 use super::listing::{Flow, Listing};
+use crate::unsigned::unsigned_value;
 
 pub struct TraceOptions {
     /// Record `r0`..`r10` at every step.
@@ -292,10 +293,7 @@ impl Ctx<'_> {
                     TraceWriter::register_variable_with_full_value(
                         self.writer,
                         &format!("r{r}"),
-                        ValueRecord::Int {
-                            i: *value as i64,
-                            type_id: self.u64_type,
-                        },
+                        unsigned_value(*value, self.u64_type),
                     );
                 }
             }
@@ -334,10 +332,7 @@ impl Ctx<'_> {
                             returns.pop();
                             TraceWriter::register_return(
                                 self.writer,
-                                ValueRecord::Int {
-                                    i: entry[0] as i64,
-                                    type_id: self.u64_type,
-                                },
+                                unsigned_value(entry[0], self.u64_type),
                             );
                         }
                     }

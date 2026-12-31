@@ -52,7 +52,9 @@ use eyre::{Context, Result, eyre};
 use crate::cpi::{CpiDetector, CpiEvent};
 use crate::dwarf::DwarfParser;
 use crate::multi_program::ProgramRegistry;
+use crate::onchain::listing::Listing;
 use crate::register_trace::{RegisterSnapshot, parse_regs_file};
+use crate::unsigned::unsigned_value;
 
 /// Read per-line byte counts for `path` and return them as a flat `Vec<u32>`
 /// where entry `i` is the addressable column count of source line `i+1`
@@ -128,13 +130,52 @@ pub fn record_from_traces(
     //    landing points.  DWARF emitters that only produce line-only
     //    entries (e.g. `-g1` builds) leave `column == None` and the
     //    writer falls back to the column-less step path.
-    let source_locations: Vec<(u64, String, u32, Option<u32>)> = snapshots
+    let mut source_locations: Vec<(u64, String, u32, Option<u32>)> = snapshots
         .iter()
         .filter_map(|snap| {
             let loc = dwarf.find_location(snap.pc())?;
             Some((snap.pc(), loc.file, loc.line, loc.column))
         })
         .collect();
+    let dwarf_mapped = source_locations.len();
+
+    // A PC with no DWARF location used to be skipped, which dropped every
+    // instruction of a stripped program. Point those PCs at a disassembly
+    // listing, the same position space the on-chain recorder uses.
+    let mapped_pcs: std::collections::HashSet<u64> =
+        source_locations.iter().map(|(pc, _, _, _)| *pc).collect();
+    let listing_path = if snapshots
+        .iter()
+        .any(|snap| !mapped_pcs.contains(&snap.pc()))
+    {
+        std::fs::create_dir_all(out_dir)
+            .with_context(|| format!("cannot create output dir: {}", out_dir.display()))?;
+        let listing = Listing::from_elf_bytes(elf_data)?;
+        let stem = source_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("program");
+        let listing_path = out_dir.join(format!("{stem}.sbf"));
+        std::fs::write(&listing_path, listing.text())
+            .with_context(|| format!("cannot write listing {}", listing_path.display()))?;
+        let listing_path = std::fs::canonicalize(&listing_path).unwrap_or(listing_path);
+        let listing_str = listing_path.to_string_lossy().into_owned();
+        let mut filled = mapped_pcs;
+        for snap in &snapshots {
+            let pc = snap.pc();
+            if filled.insert(pc) {
+                source_locations.push((
+                    pc,
+                    listing_str.clone(),
+                    listing.line_of(pc as usize),
+                    None,
+                ));
+            }
+        }
+        Some(listing_path)
+    } else {
+        None
+    };
 
     // Convert to borrowed form for the shared implementation.
     let source_locs_ref: Vec<(u64, &str, u32, Option<u32>)> = source_locations
@@ -177,15 +218,20 @@ pub fn record_from_traces(
     // ``solana_flow_test.rs``.  Skip stdlib / cargo-registry paths
     // and prefer the first DWARF location that lives outside both,
     // i.e. the user's program source.
-    let trace_source_path: PathBuf = if let Some((_, f, _, _)) = source_locations
+    let dwarf_locations = &source_locations[..dwarf_mapped];
+    let trace_source_path: PathBuf = if let Some((_, f, _, _)) = dwarf_locations
         .iter()
         .find(|(_, f, _, _)| !is_third_party_source(f))
     {
         PathBuf::from(f)
     } else if let Some(rs) = sibling_rs_source(source_path) {
         rs
-    } else if let Some((_, f, _, _)) = source_locations.first() {
+    } else if let Some((_, f, _, _)) = dwarf_locations.first() {
         PathBuf::from(f)
+    } else if dwarf_mapped == 0 {
+        listing_path
+            .clone()
+            .unwrap_or_else(|| source_path.to_path_buf())
     } else {
         source_path.to_path_buf()
     };
@@ -202,7 +248,7 @@ pub fn record_from_traces(
     // calltrace`` assertion finds the real function name.
     let trace_source_path = resolve_source_against_elf_crate(&trace_source_path, source_path);
     eprintln!(
-        "Trace source path: {} ({} DWARF source locations)",
+        "Trace source path: {} ({} source locations)",
         trace_source_path.display(),
         source_locations.len(),
     );
@@ -2085,10 +2131,7 @@ pub fn record_from_snapshots_into_writer(
         // Emit register values as variables (r0 through r10).
         for r in 0..=10 {
             let name = format!("r{r}");
-            let value = ValueRecord::Int {
-                i: snap.reg(r) as i64,
-                type_id: type_ids.int,
-            };
+            let value = unsigned_value(snap.reg(r), type_ids.int);
             TraceWriter::register_variable_with_full_value(writer, &name, value);
         }
 
@@ -2296,10 +2339,7 @@ pub fn record_with_cpi(
                 let _ = TraceWriter::arg(
                     &mut *writer,
                     "target_pc",
-                    ValueRecord::Int {
-                        i: target_pc as i64,
-                        type_id: pc_type_id,
-                    },
+                    unsigned_value(target_pc, pc_type_id),
                 );
                 TraceWriter::register_call(&mut *writer, cpi_fn_id, vec![]);
                 fn_stack.push(callee_name);
@@ -2422,10 +2462,7 @@ pub fn record_with_cpi(
         // Emit register values as variables (r0 through r10).
         for r in 0..=10 {
             let name = format!("r{r}");
-            let value = ValueRecord::Int {
-                i: snap.reg(r) as i64,
-                type_id: type_ids.int,
-            };
+            let value = unsigned_value(snap.reg(r), type_ids.int);
             TraceWriter::register_variable_with_full_value(&mut *writer, &name, value);
         }
 
