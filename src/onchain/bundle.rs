@@ -20,6 +20,29 @@ use serde::{Deserialize, Serialize};
 /// The `format` member a bundle must carry, verbatim.
 pub const BUNDLE_FORMAT: &str = "codetracer-solana/replay-bundle@1";
 
+/// A Solana transaction signature is 64 bytes of base-58.
+///
+/// This lives here, beside the bundle type, because a bundle's `signature` is
+/// read from a file that the recorder does not control and then becomes part of
+/// an output path (`traces/<signature>/`). Checking it where the bundle is READ
+/// means no later code ever holds an unchecked value.
+///
+/// The single-signature `replay` path checks its command-line argument with the
+/// same function, so the two entries cannot drift apart. Checking locally also
+/// means a bad argument never needs an RPC call just to be rejected.
+pub fn validate_signature(signature: &str) -> Result<()> {
+    let bytes = bs58::decode(signature)
+        .into_vec()
+        .map_err(|e| eyre::eyre!("invalid transaction signature {signature:?}: {e}"))?;
+    if bytes.len() != 64 {
+        bail!(
+            "invalid transaction signature {signature:?}: decoded length is {} bytes, expected 64",
+            bytes.len()
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplayBundle {
@@ -131,6 +154,18 @@ pub fn read_bundle(path: &Path) -> Result<ReplayBundle> {
             bundle.format,
             BUNDLE_FORMAT
         );
+    }
+    // Refuse the whole bundle before anything is written, rather than when the
+    // offending transaction's trace is about to be created: a bundle whose
+    // every signature is sound is the only kind this recorder replays.
+    for (i, tx) in bundle.transactions.iter().enumerate() {
+        validate_signature(&tx.signature).with_context(|| {
+            format!(
+                "bundle {}: transaction {} does not carry a usable signature",
+                path.display(),
+                i
+            )
+        })?;
     }
     Ok(bundle)
 }

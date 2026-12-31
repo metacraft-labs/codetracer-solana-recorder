@@ -262,22 +262,6 @@ fn read_elf_file(path: &Path) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// A Solana transaction signature is 64 bytes of base-58. Checking that
-/// locally means DISABLED (and a bad argument) never needs an RPC call
-/// just to reject the input.
-fn validate_signature(signature: &str) -> Result<()> {
-    let bytes = bs58::decode(signature)
-        .into_vec()
-        .map_err(|e| eyre::eyre!("invalid transaction signature {signature:?}: {e}"))?;
-    if bytes.len() != 64 {
-        eyre::bail!(
-            "invalid transaction signature {signature:?}: decoded length is {} bytes, expected 64",
-            bytes.len()
-        );
-    }
-    Ok(())
-}
-
 /// Program ELF and DWARF ELF for `record`.
 ///
 /// `--elf` without a positional names the program (the README form
@@ -463,7 +447,7 @@ fn record(args: RecordArgs) -> Result<()> {
 
 /// Execute the `replay` subcommand.
 fn replay(args: ReplayArgs) -> Result<()> {
-    validate_signature(&args.signature)?;
+    codetracer_solana_recorder::onchain::bundle::validate_signature(&args.signature)?;
     if recording_disabled() {
         eprintln!("{ENV_DISABLED} is set; skipping replay recording (no output written).");
         return Ok(());

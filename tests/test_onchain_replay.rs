@@ -707,3 +707,192 @@ fn test_an_sbf_invocation_without_its_register_trace_is_caught() {
     let named = untraced_sbf_invocations(&exec, |p| replay.is_builtin(p));
     assert_eq!(named, vec![exec.instructions[victim].program_id.clone()]);
 }
+
+// ---------------------------------------------------------------------------
+// A bundle's `signature` field becomes part of the output path
+// (`traces/<signature>/`), and a bundle is a file the recorder does not
+// control. These cover both halves of the repair: the value is checked where
+// the bundle is READ, so no later code holds an unchecked one, and the folders
+// made below the output folder refuse an entry that is already there and is
+// not a real directory.
+//
+// The two controls at the end exist because the strict creation could
+// otherwise break a use that is supported today and had no test: replaying the
+// same bundle twice into one output folder, which `verdicts.jsonl`'s truncating
+// `File::create` shows is intended, and a bundle carrying one signature twice.
+// ---------------------------------------------------------------------------
+
+/// Read a fixture back through the real `read_bundle`, with its first
+/// transaction's `signature` replaced. Returns the error chain as text so a
+/// test can say which refusal it expected.
+fn read_with_signature(name: &str, signature: &str) -> Result<ReplayBundle, String> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/onchain");
+    let text =
+        std::fs::read_to_string(dir.join(format!("{name}.bundle.json"))).expect("fixture reads");
+    let mut doc: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+    doc["transactions"][0]["signature"] = serde_json::Value::String(signature.to_string());
+    let dest = tempfile::NamedTempFile::new().expect("temp file");
+    std::fs::write(dest.path(), serde_json::to_vec(&doc).expect("re-serializes"))
+        .expect("temp file writes");
+    read_bundle(dest.path()).map_err(|e| format!("{e:#}"))
+}
+
+#[test]
+fn a_bundle_signature_that_climbs_out_of_the_output_folder_is_refused() {
+    for bad in ["../..", "../../escaped", "..", "../sibling/escaped"] {
+        let err = read_with_signature("p-token-transfer", bad)
+            .expect_err("a traversing signature must not be accepted");
+        assert!(
+            err.contains("does not carry a usable signature"),
+            "signature {bad:?} was refused, but not by the signature check: {err}"
+        );
+    }
+}
+
+#[test]
+fn an_absolute_bundle_signature_is_refused() {
+    for bad in ["/tmp/escaped", "/etc/cron.d/escaped"] {
+        let err = read_with_signature("p-token-transfer", bad)
+            .expect_err("an absolute signature must not be accepted");
+        assert!(
+            err.contains("does not carry a usable signature"),
+            "signature {bad:?} was refused, but not by the signature check: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_bundle_signature_of_the_wrong_length_is_refused() {
+    // Valid base-58 that is not a signature: 32 bytes, the width of a pubkey,
+    // rather than a signature's 64. The alphabet rule cannot catch this one.
+    let err = read_with_signature("p-token-transfer", "11111111111111111111111111111111")
+        .expect_err("a 32-byte value must not pass as a signature");
+    assert!(
+        err.contains("decoded length is 32 bytes, expected 64"),
+        "refused, but not for its length: {err}"
+    );
+}
+
+#[test]
+fn a_bundle_signature_outside_the_base58_alphabet_is_refused() {
+    // The real signature with its first character replaced by `0`, which
+    // base-58 excludes: same length, one character off the alphabet.
+    let real = "5o9NiMoWj5w2EQVWNB42RyMxMjscoT4cEssYruwwc2GJKZ61oT8g8dGPizJEPodzY3jcRdLQPQXKRbmmVxyopy1u";
+    let bad = format!("0{}", &real[1..]);
+    let err =
+        read_with_signature("p-token-transfer", &bad).expect_err("a non-base58 value must not pass");
+    assert!(
+        err.contains("does not carry a usable signature"),
+        "refused, but not by the signature check: {err}"
+    );
+}
+
+#[test]
+fn the_fixtures_own_signature_is_accepted() {
+    // The positive control for the four refusals above: the check must not
+    // refuse a real signature, or every test above would pass vacuously.
+    let real = "5o9NiMoWj5w2EQVWNB42RyMxMjscoT4cEssYruwwc2GJKZ61oT8g8dGPizJEPodzY3jcRdLQPQXKRbmmVxyopy1u";
+    let bundle = read_with_signature("p-token-transfer", real)
+        .expect("a real signature must still be accepted");
+    assert_eq!(bundle.transactions[0].signature, real);
+}
+
+#[test]
+fn a_bundle_with_a_bad_signature_is_refused_before_anything_is_written() {
+    use codetracer_solana_recorder::onchain::{ctfs::TraceOptions, replay_bundle_file};
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/onchain");
+    let text = std::fs::read_to_string(dir.join("p-token-transfer.bundle.json")).expect("reads");
+    let mut doc: serde_json::Value = serde_json::from_str(&text).expect("parses");
+    doc["transactions"][0]["signature"] = serde_json::Value::String("../../escaped".into());
+    let bundle_file = tempfile::NamedTempFile::new().expect("temp file");
+    std::fs::write(bundle_file.path(), serde_json::to_vec(&doc).unwrap()).expect("writes");
+
+    let parent = tempfile::tempdir().expect("tempdir");
+    let out = parent.path().join("out");
+    let err = match replay_bundle_file(bundle_file.path(), &out, &TraceOptions { registers: false })
+    {
+        Ok(_) => panic!("the bundle must be refused"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{err:#}").contains("does not carry a usable signature"),
+        "refused, but not by the signature check: {err:#}"
+    );
+    // The reader refuses before the driver runs, so the output folder is not
+    // even brought into being.
+    assert!(
+        !out.exists(),
+        "the output folder was created although the bundle was refused"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_planted_where_a_trace_folder_goes_is_refused() {
+    use codetracer_solana_recorder::onchain::{ctfs::TraceOptions, replay_bundle};
+    let bundle = fixture("p-token-transfer");
+    let (exec, _) = run(&bundle);
+    let good = with_recorded_prefacts(&bundle, &exec.account_keys);
+    let sig = good.transactions[0].signature.clone();
+
+    let out = tempfile::tempdir().expect("tempdir");
+    let victim = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(out.path().join("traces")).expect("traces/ is made by hand here");
+    std::os::unix::fs::symlink(victim.path(), out.path().join("traces").join(&sig))
+        .expect("the link is planted");
+
+    let err = match replay_bundle(&good, out.path(), &TraceOptions { registers: false }) {
+        Ok(_) => panic!("a planted link must be refused"),
+        Err(e) => e,
+    };
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("refusing to write into") && err.contains(&sig),
+        "refused, but not by the planted-entry rule, and the folder must be named: {err}"
+    );
+    assert_eq!(
+        std::fs::read_dir(victim.path()).expect("victim reads").count(),
+        0,
+        "the link was followed: something was written through it"
+    );
+}
+
+#[test]
+fn control_the_same_bundle_replayed_twice_into_one_folder_still_succeeds() {
+    use codetracer_solana_recorder::onchain::{ctfs::TraceOptions, replay_bundle};
+    let bundle = fixture("p-token-transfer");
+    let (exec, _) = run(&bundle);
+    let good = with_recorded_prefacts(&bundle, &exec.account_keys);
+    let opts = TraceOptions { registers: false };
+
+    let out = tempfile::tempdir().expect("tempdir");
+    replay_bundle(&good, out.path(), &opts).expect("the first replay writes");
+    // Supported today: verdicts.jsonl is truncated rather than refused, and the
+    // README calls this the form a capture writes and CI pins. The strict
+    // folder creation must reuse a real directory a previous run left.
+    replay_bundle(&good, out.path(), &opts)
+        .expect("replaying the same bundle into the same folder must still succeed");
+}
+
+#[test]
+fn control_a_bundle_carrying_one_signature_twice_is_not_refused_by_the_folder_rule() {
+    use codetracer_solana_recorder::onchain::{ctfs::TraceOptions, replay_bundle};
+    let bundle = fixture("p-token-transfer");
+    let (exec, _) = run(&bundle);
+    let mut good = with_recorded_prefacts(&bundle, &exec.account_keys);
+    let repeated = good.transactions[0].clone();
+    good.transactions.push(repeated);
+
+    let out = tempfile::tempdir().expect("tempdir");
+    // Nothing dedupes signatures inside one bundle, so both transactions write
+    // into one folder. Whether replaying a transaction twice succeeds on the
+    // chain's own terms is not this test's business; what it holds is that the
+    // folder rule is not what stops it.
+    if let Err(e) = replay_bundle(&good, out.path(), &TraceOptions { registers: false }) {
+        let e = format!("{e:#}");
+        assert!(
+            !e.contains("refusing to write into"),
+            "the folder rule refused a repeated signature inside one bundle: {e}"
+        );
+    }
+}

@@ -119,10 +119,14 @@ fn run_transaction_with_traces(
                     .filter_map(|r| r.listing)
                     .filter_map(|k| replay.listing(k).map(|l| (k, l)))
                     .collect();
+                // `traces/` is made here, so it is checked like the folder
+                // below it. `out_dir` itself is the person's and is left alone.
+                let traces = out_dir.join("traces");
+                ctfs::create_dir_refusing_planted_entry(&traces)?;
                 let written = ctfs::write_transaction_trace(
                     &exec,
                     &listings,
-                    &out_dir.join("traces").join(&exec.signature),
+                    &traces.join(&exec.signature),
                     opts,
                 )?;
                 summary.traced += 1;

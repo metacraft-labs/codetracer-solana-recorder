@@ -25,7 +25,7 @@ use std::sync::Arc;
 use codetracer_trace_types::{EventLogKind, Line, NONE_VALUE, TypeKind, ValueRecord};
 use codetracer_trace_writer_nim::trace_writer::TraceWriter;
 use codetracer_trace_writer_nim::{NimTraceWriter, TraceEventsFileFormat};
-use eyre::{Result, eyre};
+use eyre::{Result, bail, eyre};
 
 use super::engine::{InstructionRecord, TxExecution};
 use super::listing::{Flow, Listing};
@@ -56,14 +56,60 @@ struct Ctx<'a> {
     calls: u64,
 }
 
+/// Create `path`, refusing an entry that is already there and is not a real
+/// directory.
+///
+/// `create_dir_all` treats ANY existing entry as success and follows a symbolic
+/// link, so a link planted where the recorder is about to write sends the write
+/// wherever the link points. `create_dir` answers `AlreadyExists` instead, and
+/// `symlink_metadata` then describes the entry ITSELF rather than what it points
+/// at, so a link is never mistaken for the directory it names.
+///
+/// An existing real directory is reused on purpose. Replaying the same bundle
+/// twice into one output folder is a use this code already supports --
+/// `verdicts.jsonl` is truncated rather than refused -- and two transactions in
+/// one bundle may carry the same signature; neither must turn into an error.
+///
+/// Apply it only below the output folder the person named. That folder may
+/// legitimately be a link of their own, and it is not this code's to judge.
+pub fn create_dir_refusing_planted_entry(path: &Path) -> Result<()> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let found = std::fs::symlink_metadata(path)
+                .map_err(|e| eyre!("cannot inspect {}: {e}", path.display()))?;
+            if found.is_dir() {
+                return Ok(());
+            }
+            let kind = if found.file_type().is_symlink() {
+                "a symbolic link"
+            } else {
+                "a file or another kind of entry"
+            };
+            bail!(
+                "refusing to write into {}: {} is already there. A bundle's `signature` field \
+                 names this folder, so an entry planted here would put the trace somewhere else \
+                 entirely. Remove it, or replay into a different --out-dir.",
+                path.display(),
+                kind
+            )
+        }
+        Err(e) => Err(eyre!("cannot create {}: {e}", path.display())),
+    }
+}
+
 pub fn write_transaction_trace(
     exec: &TxExecution,
     listings: &HashMap<u64, Arc<Listing>>,
     out_dir: &Path,
     opts: &TraceOptions,
 ) -> Result<WrittenTrace> {
-    std::fs::create_dir_all(out_dir.join("listings"))
-        .map_err(|e| eyre!("cannot create {}: {e}", out_dir.display()))?;
+    // Both of these sit below the person's output folder and are made here, so
+    // an existing entry that is not a real directory is refused instead of
+    // being written through. The per-transaction folder is named by a bundle's
+    // `signature` field, which arrives from outside the recorder.
+    create_dir_refusing_planted_entry(out_dir)?;
+    create_dir_refusing_planted_entry(&out_dir.join("listings"))?;
     let out_dir = std::fs::canonicalize(out_dir)?;
 
     // transaction.txt: header, then one line per instruction-trace entry.
