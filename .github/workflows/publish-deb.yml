@@ -49,11 +49,19 @@ on:
         type: boolean
         default: false
 
+# No job here writes to this repository.
+permissions:
+  contents: read
+
 jobs:
-  build-and-publish-deb:
-    runs-on: [self-hosted, linux, "${{ (inputs.arch || 'amd64') == 'arm64' && 'arm64' || 'x64' }}"]
+  build-deb:
+    # GitHub's own machine: this job prepares what is released. It holds no
+    # publishing credential.
+    runs-on: ${{ (inputs.arch || 'amd64') == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      package: ${{ steps.sum.outputs.package }}
     name: deb / ${{ inputs.arch || 'amd64' }}
-    environment: deb
     env:
       ARCH: ${{ inputs.arch || 'amd64' }}
     steps:
@@ -152,10 +160,53 @@ jobs:
           nix shell --inputs-from . nixpkgs#dpkg nixpkgs#just nixpkgs#python3 -c \
             just verify-deb out
 
-      - name: Sign .deb
-        if: ${{ inputs.dry_run == false }}
+      - name: Record the package's sha256
+        id: sum
+        run: |
+          set -euo pipefail
+          cd out
+          files=(*.deb)
+          if [[ ${#files[@]} -ne 1 || ! -f "${files[0]}" ]]; then
+            echo "::error::expected exactly one package, found: ${files[*]}"
+            exit 1
+          fi
+          echo "package=$(sha256sum "${files[0]}")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: codetracer-solana-recorder-${{ steps.version.outputs.version }}-${{ env.ARCH }}.deb
+          path: out/*.deb
+          if-no-files-found: error
+
+  publish-deb:
+    needs: build-deb
+    # GitHub's own machine, never a self-hosted one and without a fallback to
+    # one: this job holds a publishing credential.
+    runs-on: ubuntu-24.04
+    name: sign and upload / ${{ inputs.arch || 'amd64' }}
+    if: ${{ inputs.dry_run == false }}
+    environment: deb
+    env:
+      ARCH: ${{ inputs.arch || 'amd64' }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: codetracer-solana-recorder-${{ needs.build-deb.outputs.version }}-${{ env.ARCH }}.deb
+          path: out
+
+      - name: Check the package against the building job's sha256
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          PACKAGE: ${{ needs.build-deb.outputs.package }}
+        run: |
+          set -euo pipefail
+          cd out
+          diff <(echo "${PACKAGE#*  }") <(ls -A)
+          sha256sum --check --strict - <<< "$PACKAGE"
+
+      - name: Sign .deb
+        env:
+          VERSION: ${{ needs.build-deb.outputs.version }}
           GPG_PRIVATE_KEY: ${{ secrets.CODETRACER_AUR_GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.CODETRACER_AUR_GPG_PRIVATE_KEY_PASS }}
         run: |
@@ -165,7 +216,7 @@ jobs:
           export GNUPGHOME
           trap 'rm -rf "$GNUPGHOME"' EXIT
           # The key secret is either an armored key or its base64 encoding.
-          nix shell --inputs-from . nixpkgs#gnupg -c bash -euo pipefail -c '
+          bash -euo pipefail -c '
             if printf "%s" "$GPG_PRIVATE_KEY" | grep -q "BEGIN PGP PRIVATE KEY"; then
               printf "%s\n" "$GPG_PRIVATE_KEY"
             else
@@ -176,12 +227,11 @@ jobs:
           ' _ "$deb"
 
       - name: Upload .deb to deb.codetracer.com (R2)
-        if: ${{ inputs.dry_run == false }}
         env:
           AWS_ACCESS_KEY_ID:     ${{ secrets.CODETRACER_DEB_BUCKET_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CODETRACER_DEB_BUCKET_ACCESS_KEY }}
           AWS_SESSION_TOKEN:     ${{ secrets.CODETRACER_DEB_BUCKET_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.build-deb.outputs.version }}
         run: |
           set -euo pipefail
           if [[ -z "$AWS_ACCESS_KEY_ID" ]]; then
@@ -194,18 +244,8 @@ jobs:
           endpoint="${{ secrets.CODETRACER_DEB_BUCKET_S3_URL }}"
           # Path under the deb.codetracer.com namespace.
           dest="s3://$bucket_name/deb/codetracer-solana-recorder/$(basename "$deb")"
-          nix shell --inputs-from . nixpkgs#awscli2 -c \
-            aws --endpoint-url="$endpoint" \
+          aws --endpoint-url="$endpoint" \
             s3 cp "$deb" "$dest" --checksum-algorithm CRC32
-          nix shell --inputs-from . nixpkgs#awscli2 -c \
-            aws --endpoint-url="$endpoint" \
+          aws --endpoint-url="$endpoint" \
             s3 cp "$asc" "$dest.asc" --checksum-algorithm CRC32
           echo "Published $dest"
-
-      - name: Upload .deb artifact
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: codetracer-solana-recorder-${{ steps.version.outputs.version }}-${{ env.ARCH }}.deb
-          path: out/*.deb
-          if-no-files-found: error

@@ -51,11 +51,19 @@ on:
         type: boolean
         default: false
 
+# No job here writes to this repository.
+permissions:
+  contents: read
+
 jobs:
-  build-and-publish-rpm:
-    runs-on: [self-hosted, linux, "${{ (inputs.arch || 'x86_64') == 'aarch64' && 'arm64' || 'x64' }}"]
+  build-rpm:
+    # GitHub's own machine: this job prepares what is released. It holds no
+    # publishing credential.
+    runs-on: ${{ (inputs.arch || 'x86_64') == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      package: ${{ steps.sum.outputs.package }}
     name: rpm / ${{ inputs.arch || 'x86_64' }}
-    environment: rpm
     env:
       ARCH: ${{ inputs.arch || 'x86_64' }}
     steps:
@@ -151,8 +159,51 @@ jobs:
           nix shell --inputs-from . nixpkgs#rpm nixpkgs#just nixpkgs#python3 -c \
             just verify-rpm out
 
+      - name: Record the package's sha256
+        id: sum
+        run: |
+          set -euo pipefail
+          cd out
+          files=(*.rpm)
+          if [[ ${#files[@]} -ne 1 || ! -f "${files[0]}" ]]; then
+            echo "::error::expected exactly one package, found: ${files[*]}"
+            exit 1
+          fi
+          echo "package=$(sha256sum "${files[0]}")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload .rpm artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: codetracer-solana-recorder-${{ steps.version.outputs.version }}-${{ env.ARCH }}.rpm
+          path: out/*.rpm
+          if-no-files-found: error
+
+  publish-rpm:
+    needs: build-rpm
+    # GitHub's own machine, never a self-hosted one and without a fallback to
+    # one: this job holds a publishing credential.
+    runs-on: ubuntu-24.04
+    name: sign and upload / ${{ inputs.arch || 'x86_64' }}
+    if: ${{ inputs.dry_run == false }}
+    environment: rpm
+    env:
+      ARCH: ${{ inputs.arch || 'x86_64' }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: codetracer-solana-recorder-${{ needs.build-rpm.outputs.version }}-${{ env.ARCH }}.rpm
+          path: out
+
+      - name: Check the package against the building job's sha256
+        env:
+          PACKAGE: ${{ needs.build-rpm.outputs.package }}
+        run: |
+          set -euo pipefail
+          cd out
+          diff <(echo "${PACKAGE#*  }") <(ls -A)
+          sha256sum --check --strict - <<< "$PACKAGE"
+
       - name: Sign .rpm
-        if: ${{ inputs.dry_run == false }}
         env:
           GPG_PRIVATE_KEY: ${{ secrets.CODETRACER_AUR_GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.CODETRACER_AUR_GPG_PRIVATE_KEY_PASS }}
@@ -163,7 +214,7 @@ jobs:
           export GNUPGHOME
           trap 'rm -rf "$GNUPGHOME"' EXIT
           # The key secret is either an armored key or its base64 encoding.
-          nix shell --inputs-from . nixpkgs#gnupg -c bash -euo pipefail -c '
+          bash -euo pipefail -c '
             if printf "%s" "$GPG_PRIVATE_KEY" | grep -q "BEGIN PGP PRIVATE KEY"; then
               printf "%s\n" "$GPG_PRIVATE_KEY"
             else
@@ -174,7 +225,6 @@ jobs:
           ' _ "$rpm"
 
       - name: Upload .rpm to rpm.codetracer.com (R2)
-        if: ${{ inputs.dry_run == false }}
         env:
           AWS_ACCESS_KEY_ID:     ${{ secrets.CODETRACER_RPM_BUCKET_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CODETRACER_RPM_ACCESS_KEY }}
@@ -190,18 +240,8 @@ jobs:
           bucket_name="${{ vars.R2_CODETRACER_BUCKET_NAME }}"
           endpoint="${{ secrets.CODETRACER_RPM_BUCKET_S3_URL }}"
           dest="s3://$bucket_name/rpm/codetracer-solana-recorder/$(basename "$rpm")"
-          nix shell --inputs-from . nixpkgs#awscli2 -c \
-            aws --endpoint-url="$endpoint" \
+          aws --endpoint-url="$endpoint" \
             s3 cp "$rpm" "$dest" --checksum-algorithm CRC32
-          nix shell --inputs-from . nixpkgs#awscli2 -c \
-            aws --endpoint-url="$endpoint" \
+          aws --endpoint-url="$endpoint" \
             s3 cp "$asc" "$dest.asc" --checksum-algorithm CRC32
           echo "Published $dest"
-
-      - name: Upload .rpm artifact
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: codetracer-solana-recorder-${{ steps.version.outputs.version }}-${{ env.ARCH }}.rpm
-          path: out/*.rpm
-          if-no-files-found: error

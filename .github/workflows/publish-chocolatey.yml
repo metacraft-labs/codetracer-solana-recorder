@@ -33,14 +33,14 @@ permissions:
   contents: read
 
 jobs:
-  build-and-publish:
-    # Runs on the org's persistent reprobuild-managed Windows runners
-    # (win-ci-bare-001 / win-ci-vm-001). `dev-env-ready` means the host can
-    # enter a reprobuild dev env; `choco` itself comes from THIS repo's
-    # repro.nim `uses:` block, not from the runner.
-    runs-on: [self-hosted, Windows, X64, dev-env-ready]
-    name: build + push codetracer-solana-recorder.<version>.nupkg
-    environment: chocolatey
+  build:
+    # GitHub's own machine: this job prepares what is released. It holds no
+    # publishing credential.
+    runs-on: windows-2022
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha256: ${{ steps.sum.outputs.sha256 }}
+    name: build codetracer-solana-recorder.<version>.nupkg
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -199,12 +199,54 @@ jobs:
           cd packaging/chocolatey
           choco pack codetracer-solana-recorder.nuspec --out ../../
 
+      - name: Record the package's sha256
+        id: sum
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = (Get-FileHash -Path "codetracer-solana-recorder.$Env:VERSION.nupkg" -Algorithm SHA256).Hash.ToLower()
+          "sha256=$sha" | Out-File -FilePath $Env:GITHUB_OUTPUT -Append -Encoding ascii
+
+      - name: Upload .nupkg artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: codetracer-solana-recorder-nupkg
+          path: codetracer-solana-recorder.*.nupkg
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    # GitHub's own machine, never a self-hosted one and without a fallback to
+    # one: this job holds a publishing credential.
+    runs-on: windows-2022
+    name: push codetracer-solana-recorder.<version>.nupkg
+    if: ${{ ! inputs.dry_run }}
+    environment: chocolatey
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: codetracer-solana-recorder-nupkg
+
+      - name: Check the package against the building job's sha256
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = (Get-FileHash -Path "codetracer-solana-recorder.$Env:VERSION.nupkg" -Algorithm SHA256).Hash.ToLower()
+          if (-not $Env:SHA256 -or $sha -ne $Env:SHA256) {
+            Write-Output "::error::codetracer-solana-recorder.$Env:VERSION.nupkg has sha256 $sha, the building job recorded '$Env:SHA256'"
+            exit 1
+          }
+
       - name: choco push
-        if: ${{ ! inputs.dry_run }}
         shell: pwsh
         env:
           API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           if (-not $Env:API_KEY) {
             Write-Warning 'CHOCOLATEY_API_KEY not set; skipping push.'
@@ -213,11 +255,3 @@ jobs:
           choco push "codetracer-solana-recorder.$Env:VERSION.nupkg" `
             --source https://push.chocolatey.org/ `
             --api-key $Env:API_KEY
-
-      - name: Upload .nupkg artifact
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: codetracer-solana-recorder-nupkg
-          path: codetracer-solana-recorder.*.nupkg
-          if-no-files-found: error

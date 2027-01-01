@@ -32,9 +32,13 @@ permissions:
 
 jobs:
   refresh-manifest:
-    runs-on: [self-hosted, nixos]
+    # GitHub's own machine: this job prepares what is released. It holds no
+    # publishing credential.
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha256: ${{ steps.sum.outputs.sha256 }}
     name: refresh codetracer-solana-recorder.json
-    environment: scoop
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -173,24 +177,56 @@ jobs:
           echo "--- regenerated $f ---"
           cat "$f"
 
+      - name: Record the manifest's sha256
+        id: sum
+        run: |
+          set -euo pipefail
+          sum=$(sha256sum packaging/scoop/codetracer-solana-recorder.json | awk '{print $1}')
+          echo "sha256=$sum" >> "$GITHUB_OUTPUT"
+
+      - name: Upload manifest artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: codetracer-solana-recorder.json
+          path: packaging/scoop/codetracer-solana-recorder.json
+          if-no-files-found: error
+
+  push-manifest:
+    needs: refresh-manifest
+    # GitHub's own machine, never a self-hosted one and without a fallback to
+    # one: this job holds a publishing credential.
+    runs-on: ubuntu-24.04
+    name: push codetracer-solana-recorder.json to the bucket
+    environment: scoop
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: codetracer-solana-recorder.json
+
+      - name: Check the manifest against the preparing job's sha256
+        env:
+          SHA256: ${{ needs.refresh-manifest.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          echo "$SHA256  codetracer-solana-recorder.json" | sha256sum --check --strict -
+
       - name: Push branch to scoop bucket repo
         env:
           DEPLOY_KEY: ${{ secrets.SCOOP_BUCKET_DEPLOY_KEY }}
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.refresh-manifest.outputs.version }}
         run: |
           if [[ -z "$DEPLOY_KEY" ]]; then
-            echo "::warning::SCOOP_BUCKET_DEPLOY_KEY not set; emitting manifest as artifact instead."
-            mkdir -p /tmp/manifest
-            cp packaging/scoop/codetracer-solana-recorder.json /tmp/manifest/
+            echo "::warning::SCOOP_BUCKET_DEPLOY_KEY not set; the manifest is in this run's artifacts."
             exit 0
           fi
           mkdir -p ~/.ssh
           echo "$DEPLOY_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
-          ssh-keyscan github.com >> ~/.ssh/known_hosts
+          # GitHub's published host key (https://api.github.com/meta).
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" >> ~/.ssh/known_hosts
           git clone git@github.com:metacraft-labs/scoop-codetracer.git /tmp/bucket
           mkdir -p /tmp/bucket/bucket
-          cp packaging/scoop/codetracer-solana-recorder.json \
+          cp codetracer-solana-recorder.json \
             /tmp/bucket/bucket/codetracer-solana-recorder.json
           cd /tmp/bucket
           branch="bump/codetracer-solana-recorder-${VERSION}"
@@ -200,11 +236,3 @@ jobs:
             commit -m "codetracer-solana-recorder: ${VERSION}"
           git push -u origin "$branch"
           echo "Pushed $branch — open PR at https://github.com/metacraft-labs/scoop-codetracer/pulls"
-
-      - name: Upload manifest artifact (fallback)
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: codetracer-solana-recorder.json
-          path: packaging/scoop/codetracer-solana-recorder.json
-          if-no-files-found: error
