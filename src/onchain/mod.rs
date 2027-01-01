@@ -119,16 +119,11 @@ fn run_transaction_with_traces(
                     .filter_map(|r| r.listing)
                     .filter_map(|k| replay.listing(k).map(|l| (k, l)))
                     .collect();
+                let folder = bundle::trace_folder(out_dir, &exec.signature)?;
                 // `traces/` is made here, so it is checked like the folder
                 // below it. `out_dir` itself is the person's and is left alone.
-                let traces = out_dir.join("traces");
-                ctfs::create_dir_refusing_planted_entry(&traces)?;
-                let written = ctfs::write_transaction_trace(
-                    &exec,
-                    &listings,
-                    &traces.join(&exec.signature),
-                    opts,
-                )?;
+                ctfs::create_dir_refusing_planted_entry(&out_dir.join("traces"))?;
+                let written = ctfs::write_transaction_trace(&exec, &listings, &folder, opts)?;
                 summary.traced += 1;
                 if let Some(bundle) = &exec.bundle {
                     std::fs::write(
@@ -360,6 +355,13 @@ fn replay_stream_with_traces(
                         json!({"op": "accounts", "added": accounts.len(), "held": r.held_count()})
                     }
                     StreamOp::Tx(tx) => {
+                        // Before it runs: the accounts held stay as they are.
+                        bundle::validate_signature(&tx.signature).with_context(|| {
+                            format!(
+                                "input line {}: the transaction does not carry a usable signature",
+                                n + 1
+                            )
+                        })?;
                         let mut v = run_transaction_with_traces(
                             r,
                             &tx,

@@ -11,7 +11,7 @@
 //! prestate is exactly what the divergence check measures; the bundle does
 //! not get to assert it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use eyre::{Context, Result, bail};
@@ -41,6 +41,14 @@ pub fn validate_signature(signature: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The folder a transaction's trace is written to, below the output folder. It
+/// is named by the signature, so it is made here and nowhere else, and only for
+/// one that [`validate_signature`] accepts.
+pub fn trace_folder(out_dir: &Path, signature: &str) -> Result<PathBuf> {
+    validate_signature(signature)?;
+    Ok(out_dir.join("traces").join(signature))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
