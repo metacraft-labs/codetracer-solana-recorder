@@ -126,9 +126,9 @@ fn run_transaction_with_traces(
                 let written = ctfs::write_transaction_trace(&exec, &listings, &folder, opts)?;
                 summary.traced += 1;
                 if let Some(bundle) = &exec.bundle {
-                    std::fs::write(
-                        written.dir.join("replay.bundle.json"),
-                        serde_json::to_vec(bundle)?,
+                    ctfs::write_new_file(
+                        &written.dir.join("replay.bundle.json"),
+                        &serde_json::to_vec(bundle)?,
                     )?;
                 }
                 json!({
@@ -223,7 +223,7 @@ pub fn replay_bundle(
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("cannot create {}", out_dir.display()))?;
     let mut replay = Replay::new(bundle)?;
-    let mut verdicts = std::fs::File::create(out_dir.join("verdicts.jsonl"))?;
+    let mut verdicts = ctfs::create_new_file(&out_dir.join("verdicts.jsonl"))?;
     let mut summary = Summary::default();
     let mut last_slot = None;
 
@@ -258,7 +258,10 @@ pub fn replay_bundle(
         "afterSlot": last_slot,
         "accounts": accounts,
     });
-    std::fs::write(out_dir.join("held-state.json"), serde_json::to_vec(&held)?)?;
+    ctfs::write_new_file(
+        &out_dir.join("held-state.json"),
+        &serde_json::to_vec(&held)?,
+    )?;
     Ok(summary)
 }
 

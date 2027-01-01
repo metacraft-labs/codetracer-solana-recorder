@@ -19,6 +19,7 @@
 //! labelled as what it is, never presented as recovered variables.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -98,6 +99,87 @@ pub fn create_dir_refusing_planted_entry(path: &Path) -> Result<()> {
     }
 }
 
+/// Whether a file is already at `path`. Anything else, a link too, is refused.
+fn is_old_file(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(found) if found.is_file() => Ok(true),
+        Ok(_) => bail!(
+            "refusing to write {}: something that is not a file is already there. Remove it, or \
+             use a different --out-dir.",
+            path.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => bail!("cannot inspect {}: {e}", path.display()),
+    }
+}
+
+fn remove_old_file(path: &Path) -> Result<()> {
+    if is_old_file(path)? {
+        std::fs::remove_file(path).map_err(|e| eyre!("cannot replace {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// A new, empty file at `path`, open for writing. A file that is already there
+/// is replaced; anything else, a link too, is refused. `create_new` holds this
+/// for an entry that appears in between as well.
+pub fn create_new_file(path: &Path) -> Result<std::fs::File> {
+    remove_old_file(path)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| eyre!("cannot write {}: {e}", path.display()))
+}
+
+/// Write `text` into a new file at `path`, see [`create_new_file`].
+pub fn write_new_file(path: &Path, text: &[u8]) -> Result<()> {
+    create_new_file(path)?
+        .write_all(text)
+        .map_err(|e| eyre!("cannot write {}: {e}", path.display()))
+}
+
+/// The name the trace writer gives to a container, without `.ct`: the last part
+/// of the program's name up to its extension, by the rule of the writer, which
+/// is not the one of `Path`. A dot at the end or before another one starts no
+/// extension. `None` for a name that is no file's.
+fn container_stem(program: &str) -> Option<&str> {
+    let name = program.rsplit(std::path::is_separator).next()?;
+    if matches!(name, "" | "." | "..") || program.contains('\0') {
+        return None;
+    }
+    let bytes = name.as_bytes();
+    let dot = (1..bytes.len() - 1)
+        .rev()
+        .find(|&i| bytes[i] == b'.' && bytes[i + 1] != b'.');
+    Some(&name[..dot.unwrap_or(name.len())])
+}
+
+/// Start the container of `program`'s recording in `out_dir`. The trace writer
+/// opens the file itself and names it after the program: `<stem>.ct`, and
+/// `<stem>.ct.compact.tmp` for a moment when it is closed. Both are made way for
+/// here, as in [`create_new_file`]. It grows in its place, and what was recorded
+/// before an error can be read there.
+pub fn begin_container(writer: &mut dyn TraceWriter, program: &str, out_dir: &Path) -> Result<()> {
+    let stem = container_stem(program)
+        .ok_or_else(|| eyre!("cannot name a recording after {program:?}"))?;
+    let container = out_dir.join(format!("{stem}.ct"));
+    let compact = out_dir.join(format!("{stem}.ct.compact.tmp"));
+    // Both are looked at first: a refusal leaves an earlier recording as it is.
+    for path in [&container, &compact] {
+        is_old_file(path)?;
+    }
+    for path in [&container, &compact] {
+        remove_old_file(path)?;
+    }
+    writer
+        .begin_writing_trace_events(&out_dir.join("trace.bin"))
+        .map_err(|e| eyre!("{e}"))?;
+    // Without the native recorder around this one, the file is there now.
+    is_old_file(&container)?;
+    Ok(())
+}
+
 pub fn write_transaction_trace(
     exec: &TxExecution,
     listings: &HashMap<u64, Arc<Listing>>,
@@ -150,7 +232,10 @@ pub fn write_transaction_trace(
     // would put the directory a trace happened to be written in into the
     // container's bytes, and the same execution rebuilt elsewhere would differ.
     let tx_path = PathBuf::from("transaction.txt");
-    std::fs::write(out_dir.join(&tx_path), tx_lines.join("\n") + "\n")?;
+    write_new_file(
+        &out_dir.join(&tx_path),
+        (tx_lines.join("\n") + "\n").as_bytes(),
+    )?;
 
     let mut listing_paths = HashMap::new();
     let mut used = HashMap::new();
@@ -162,7 +247,7 @@ pub fn write_transaction_trace(
                     .ok_or_else(|| eyre!("no listing for executable {key:016x}"))?;
                 let path =
                     PathBuf::from("listings").join(format!("{}-{key:016x}.sbf", r.program_id));
-                std::fs::write(out_dir.join(&path), listing.text())?;
+                write_new_file(&out_dir.join(&path), listing.text().as_bytes())?;
                 slot.insert(path);
                 used.insert(key, listing.clone());
             }
@@ -180,8 +265,7 @@ pub fn write_transaction_trace(
     writer
         .set_recording_id(&recording_id(exec.block_time, &exec.signature))
         .map_err(|e| eyre!("{e}"))?;
-    TraceWriter::begin_writing_trace_events(&mut *writer, &out_dir.join("trace.bin"))
-        .map_err(|e| eyre!("{e}"))?;
+    begin_container(&mut *writer, &exec.signature, &out_dir)?;
     TraceWriter::start(&mut *writer, &tx_path, Line(1));
     let u64_type = TraceWriter::ensure_type_id(&mut *writer, TypeKind::Int, "u64");
 

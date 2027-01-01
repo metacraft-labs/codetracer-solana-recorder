@@ -460,7 +460,10 @@ fn replay(args: ReplayArgs) -> Result<()> {
         &args.signature,
     )?;
     std::fs::create_dir_all(&out_dir)?;
-    std::fs::write(out_dir.join("bundle.json"), serde_json::to_vec(&bundle)?)?;
+    codetracer_solana_recorder::onchain::ctfs::write_new_file(
+        &out_dir.join("bundle.json"),
+        &serde_json::to_vec(&bundle)?,
+    )?;
     let opts = codetracer_solana_recorder::onchain::ctfs::TraceOptions { registers: true };
     let s = codetracer_solana_recorder::onchain::replay_bundle(&bundle, &out_dir, &opts)?;
     eprintln!(

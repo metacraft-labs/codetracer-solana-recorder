@@ -865,3 +865,68 @@ fn unmapped_helper_exit_preserves_call_stack_and_post_store_locals() {
         }
     }
 }
+
+/// Records the fixture's program from its source lines into `out`.
+#[cfg(unix)]
+fn record_again(out: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_codetracer-solana-recorder"))
+        .arg("record")
+        .arg(&recording().elf)
+        .arg("--out-dir")
+        .arg(out)
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn container_in(out: &Path) -> PathBuf {
+    std::fs::read_dir(out)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "ct"))
+        .unwrap()
+}
+
+/// The container of a source recording is a new file: what another name of an
+/// old one shows does not change.
+#[cfg(unix)]
+#[test]
+fn a_source_recording_is_a_new_file() {
+    let out = tempfile::tempdir().unwrap();
+    assert!(record_again(out.path()).status.success());
+    let container = container_in(out.path());
+    let other = tempfile::tempdir().unwrap();
+    let old = other.path().join("old");
+    std::fs::write(&container, "old").unwrap();
+    std::fs::hard_link(&container, &old).unwrap();
+    assert!(record_again(out.path()).status.success(), "a second time");
+    let kept = std::fs::read(&old).unwrap() == b"old";
+    assert!(kept, "written into the old file");
+    assert_ne!(std::fs::read(&container).unwrap(), b"old");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_source_recording_is_not_written_through_a_link() {
+    let out = tempfile::tempdir().unwrap();
+    assert!(record_again(out.path()).status.success());
+    let container = container_in(out.path());
+    let elsewhere = tempfile::tempdir().unwrap();
+    for there in [true, false] {
+        let target = elsewhere.path().join(there.to_string());
+        if there {
+            std::fs::write(&target, "kept").unwrap();
+        }
+        std::fs::remove_file(&container).unwrap();
+        std::os::unix::fs::symlink(&target, &container).unwrap();
+        let refused = record_again(out.path());
+        let kept = std::fs::read(&target).ok();
+        assert!(
+            kept.as_deref() == there.then_some(b"kept".as_slice()),
+            "written through the link"
+        );
+        assert!(!refused.status.success());
+        let e = String::from_utf8_lossy(&refused.stderr);
+        assert!(e.contains("refusing to write"), "{e}");
+    }
+}

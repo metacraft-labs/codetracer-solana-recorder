@@ -29,6 +29,7 @@ use eyre::{Context, Result, eyre};
 use solana_sbpf::ebpf;
 
 use crate::executor::ExecutionTrace;
+use crate::onchain::ctfs::begin_container;
 use crate::recorder::read_line_lengths_for_path;
 use crate::register_trace::parse_regs_file;
 use crate::sbf_memory::{InstructionEffect, ShadowMemory, decode};
@@ -86,8 +87,7 @@ pub fn record_execution(
     let program_name = first_path.to_string_lossy().into_owned();
     let mut writer = create_trace_writer(&program_name, &[], TraceEventsFileFormat::Ctfs);
     let writer: &mut dyn TraceWriter = &mut *writer;
-    TraceWriter::begin_writing_trace_events(writer, &out_dir.join("trace.bin"))
-        .map_err(|e| eyre!("{e}"))?;
+    begin_container(writer, &program_name, out_dir)?;
 
     writer.enable_column_aware_steps();
     writer.enable_column_breakpoints_support();

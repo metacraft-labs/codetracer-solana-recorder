@@ -17,6 +17,7 @@ use codetracer_trace_writer_nim::trace_writer::TraceWriter;
 use codetracer_trace_writer_nim::{TraceEventsFileFormat, create_trace_writer};
 use eyre::{Result, eyre};
 
+use crate::onchain::ctfs::{begin_container, create_new_file};
 use crate::register_trace::{ROW_SIZE, RegisterSnapshot};
 
 // The recorder is CTFS-only per `Recorder-CLI-Conventions.md` §4 (see
@@ -167,11 +168,8 @@ impl CodeTracerTracer {
         let program_name = source_path.to_string_lossy();
         let mut writer = create_trace_writer(&program_name, &[], CTFS_FORMAT);
 
-        // CTFS-only writer — events stream lives in `trace.bin`.
-        let events_path = out_dir.join("trace.bin");
-
-        TraceWriter::begin_writing_trace_events(&mut *writer, &events_path)
-            .map_err(|e| eyre!("{e}"))?;
+        // CTFS-only writer.
+        begin_container(&mut *writer, &program_name, out_dir)?;
 
         // Opt the writer into column-aware step encoding before any
         // step is emitted.  `meta.dat` bit 4 (`FlagHasColumnAwareSteps`)
@@ -384,8 +382,7 @@ pub struct RegisterTraceTracer {
 impl RegisterTraceTracer {
     /// Create a new `RegisterTraceTracer` that writes to `output_path`.
     pub fn new(output_path: &Path) -> Result<Self> {
-        let file = std::fs::File::create(output_path)
-            .map_err(|e| eyre!("cannot create regs output file: {e}"))?;
+        let file = create_new_file(output_path)?;
         Ok(Self {
             file: std::io::BufWriter::new(file),
             rows_written: 0,

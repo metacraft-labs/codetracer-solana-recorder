@@ -52,6 +52,7 @@ use eyre::{Context, Result, eyre};
 use crate::cpi::{CpiDetector, CpiEvent};
 use crate::dwarf::DwarfParser;
 use crate::multi_program::ProgramRegistry;
+use crate::onchain::ctfs::begin_container;
 use crate::register_trace::{RegisterSnapshot, parse_regs_file};
 
 /// Read per-line byte counts for `path` and return them as a flat `Vec<u32>`
@@ -591,12 +592,7 @@ pub fn record_from_snapshots_with_columns(
     let program_name = source_path.to_string_lossy();
     let mut writer = create_trace_writer(&program_name, &[], CTFS_FORMAT);
 
-    // Set up output files.  CTFS-only writer — events stream lives in
-    // `trace.bin`.
-    let events_path = out_dir.join("trace.bin");
-
-    TraceWriter::begin_writing_trace_events(&mut *writer, &events_path)
-        .map_err(|e| eyre!("{e}"))?;
+    begin_container(&mut *writer, &program_name, out_dir)?;
 
     record_from_snapshots_into_writer(snapshots, source_locations, source_path, &mut *writer)?;
 
@@ -2145,12 +2141,7 @@ pub fn record_with_cpi(
     let program_name = source_path.to_string_lossy();
     let mut writer = create_trace_writer(&program_name, &[], CTFS_FORMAT);
 
-    // Set up output files.  CTFS-only writer — events stream lives in
-    // `trace.bin`.
-    let events_path = out_dir.join("trace.bin");
-
-    TraceWriter::begin_writing_trace_events(&mut *writer, &events_path)
-        .map_err(|e| eyre!("{e}"))?;
+    begin_container(&mut *writer, &program_name, out_dir)?;
 
     // Opt the writer into column-aware step encoding.  Mirrors the
     // non-CPI path: when DWARF carries column info the recorder layers
