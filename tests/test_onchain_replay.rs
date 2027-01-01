@@ -732,8 +732,11 @@ fn read_with_signature(name: &str, signature: &str) -> Result<ReplayBundle, Stri
     let mut doc: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
     doc["transactions"][0]["signature"] = serde_json::Value::String(signature.to_string());
     let dest = tempfile::NamedTempFile::new().expect("temp file");
-    std::fs::write(dest.path(), serde_json::to_vec(&doc).expect("re-serializes"))
-        .expect("temp file writes");
+    std::fs::write(
+        dest.path(),
+        serde_json::to_vec(&doc).expect("re-serializes"),
+    )
+    .expect("temp file writes");
     read_bundle(dest.path()).map_err(|e| format!("{e:#}"))
 }
 
@@ -777,10 +780,11 @@ fn a_bundle_signature_of_the_wrong_length_is_refused() {
 fn a_bundle_signature_outside_the_base58_alphabet_is_refused() {
     // The real signature with its first character replaced by `0`, which
     // base-58 excludes: same length, one character off the alphabet.
-    let real = "5o9NiMoWj5w2EQVWNB42RyMxMjscoT4cEssYruwwc2GJKZ61oT8g8dGPizJEPodzY3jcRdLQPQXKRbmmVxyopy1u";
+    let real =
+        "5o9NiMoWj5w2EQVWNB42RyMxMjscoT4cEssYruwwc2GJKZ61oT8g8dGPizJEPodzY3jcRdLQPQXKRbmmVxyopy1u";
     let bad = format!("0{}", &real[1..]);
-    let err =
-        read_with_signature("p-token-transfer", &bad).expect_err("a non-base58 value must not pass");
+    let err = read_with_signature("p-token-transfer", &bad)
+        .expect_err("a non-base58 value must not pass");
     assert!(
         err.contains("does not carry a usable signature"),
         "refused, but not by the signature check: {err}"
@@ -791,7 +795,8 @@ fn a_bundle_signature_outside_the_base58_alphabet_is_refused() {
 fn the_fixtures_own_signature_is_accepted() {
     // The positive control for the four refusals above: the check must not
     // refuse a real signature, or every test above would pass vacuously.
-    let real = "5o9NiMoWj5w2EQVWNB42RyMxMjscoT4cEssYruwwc2GJKZ61oT8g8dGPizJEPodzY3jcRdLQPQXKRbmmVxyopy1u";
+    let real =
+        "5o9NiMoWj5w2EQVWNB42RyMxMjscoT4cEssYruwwc2GJKZ61oT8g8dGPizJEPodzY3jcRdLQPQXKRbmmVxyopy1u";
     let bundle = read_with_signature("p-token-transfer", real)
         .expect("a real signature must still be accepted");
     assert_eq!(bundle.transactions[0].signature, real);
@@ -851,7 +856,9 @@ fn a_link_planted_where_a_trace_folder_goes_is_refused() {
         "refused, but not by the planted-entry rule, and the folder must be named: {err}"
     );
     assert_eq!(
-        std::fs::read_dir(victim.path()).expect("victim reads").count(),
+        std::fs::read_dir(victim.path())
+            .expect("victim reads")
+            .count(),
         0,
         "the link was followed: something was written through it"
     );
